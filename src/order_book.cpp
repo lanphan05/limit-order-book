@@ -42,7 +42,7 @@ void OrderBook::rest(const Order& order) {
 
 std::vector<Trade> OrderBook::add_limit(OrderId id, Side side, Price price, Quantity quantity) {
     std::vector<Trade> trades;
-    if (quantity == 0 || index_.contains(id)) return trades;
+    if (price <= 0 || quantity == 0 || index_.contains(id)) return trades;
 
     Order taker{id, side, price, quantity};
     if (side == Side::Buy) {
@@ -88,13 +88,31 @@ bool OrderBook::cancel(OrderId id) {
 }
 
 std::vector<Trade> OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity) {
-    // TODO(week 1): implement. See the header for the priority rules to follow.
-    // Hint: a same-price quantity decrease can edit loc.it->quantity in place;
-    // everything else is cancel(id) followed by add_limit(...).
-    (void)id;
-    (void)new_price;
-    (void)new_quantity;
-    return {};
+    auto found = index_.find(id);
+    if (found == index_.end()) return {};  // unknown id: book unchanged
+
+    // Validate before touching the book, using the same rule as add_limit (price > 0,
+    // quantity > 0). Checking here, before cancel(), matters: otherwise the order would be
+    // cancelled and then rejected by add_limit, silently deleting it.
+    if (new_price <= 0 || new_quantity == 0) return {};
+
+    Locator& loc = found->second;
+    const Quantity current_quantity = loc.it->quantity;
+
+    if (new_price == loc.price && new_quantity <= current_quantity) {
+        // Same price, same or smaller size: edit the list node in place. The node stays where
+        // it is in the FIFO, so the order keeps its time priority. No trades are possible
+        // because the price did not move.
+        loc.it->quantity = new_quantity;
+        return {};
+    }
+
+    // Price change or size increase: cancel + re-add, which loses time priority and may cross.
+    // Copy what we need *before* cancel(): cancel erases both the list node and the index
+    // entry, so `loc` and `loc.it` dangle afterwards.
+    const Side side = loc.side;
+    cancel(id);
+    return add_limit(id, side, new_price, new_quantity);
 }
 
 std::optional<Price> OrderBook::best_bid() const {

@@ -110,6 +110,13 @@ TEST(OrderBook, CancelUnknownOrderReturnsFalse) {
     EXPECT_FALSE(book.cancel(1));
 }
 
+TEST(OrderBook, RejectsNonPositivePrice) {
+    OrderBook book;
+    EXPECT_TRUE(book.add_limit(1, Side::Buy, 0, 5).empty());
+    EXPECT_TRUE(book.add_limit(2, Side::Sell, -1, 5).empty());
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
 TEST(OrderBook, RejectsDuplicateIdAndZeroQuantity) {
     OrderBook book;
     book.add_limit(1, Side::Buy, 100, 5);
@@ -120,10 +127,10 @@ TEST(OrderBook, RejectsDuplicateIdAndZeroQuantity) {
 }
 
 // ---------------------------------------------------------------------------
-// Week 1 exercise: implement OrderBook::modify, then remove the DISABLED_ prefixes.
+// OrderBook::modify
 // ---------------------------------------------------------------------------
 
-TEST(OrderBookModify, DISABLED_QuantityDecreaseKeepsPriority) {
+TEST(OrderBookModify, QuantityDecreaseKeepsPriority) {
     OrderBook book;
     book.add_limit(1, Side::Sell, 100, 10);
     book.add_limit(2, Side::Sell, 100, 10);
@@ -134,7 +141,7 @@ TEST(OrderBookModify, DISABLED_QuantityDecreaseKeepsPriority) {
     EXPECT_EQ(trades[0].maker_id, 1u);
 }
 
-TEST(OrderBookModify, DISABLED_QuantityIncreaseLosesPriority) {
+TEST(OrderBookModify, QuantityIncreaseLosesPriority) {
     OrderBook book;
     book.add_limit(1, Side::Sell, 100, 5);
     book.add_limit(2, Side::Sell, 100, 5);
@@ -144,7 +151,7 @@ TEST(OrderBookModify, DISABLED_QuantityIncreaseLosesPriority) {
     EXPECT_EQ(trades[0].maker_id, 2u);
 }
 
-TEST(OrderBookModify, DISABLED_PriceChangeCanCross) {
+TEST(OrderBookModify, PriceChangeCanCross) {
     OrderBook book;
     book.add_limit(1, Side::Sell, 101, 5);
     book.add_limit(2, Side::Buy, 99, 5);
@@ -154,8 +161,69 @@ TEST(OrderBookModify, DISABLED_PriceChangeCanCross) {
     EXPECT_EQ(book.order_count(), 0u);
 }
 
-TEST(OrderBookModify, DISABLED_UnknownIdDoesNothing) {
+TEST(OrderBookModify, UnknownIdDoesNothing) {
     OrderBook book;
     EXPECT_TRUE(book.modify(7, 100, 5).empty());
     EXPECT_EQ(book.order_count(), 0u);
+}
+
+// Shrinking the middle order of a three-order level must not move it: fills still go 1, 2, 3.
+TEST(OrderBookModify, SamePriceDecreaseRetainsFifoPosition) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 100, 5);
+    book.add_limit(2, Side::Buy, 100, 5);
+    book.add_limit(3, Side::Buy, 100, 5);
+
+    EXPECT_TRUE(book.modify(2, 100, 2).empty());
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 12u);
+    EXPECT_EQ(book.order_count(), 3u);
+
+    auto trades = book.add_market(4, Side::Sell, 12);
+    ASSERT_EQ(trades.size(), 3u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[0].quantity, 5u);
+    EXPECT_EQ(trades[1].maker_id, 2u);  // still second, with the reduced size
+    EXPECT_EQ(trades[1].quantity, 2u);
+    EXPECT_EQ(trades[2].maker_id, 3u);
+    EXPECT_EQ(trades[2].quantity, 5u);
+}
+
+// Repricing a resting sell through the best bid makes it a taker: it trades at the bid's
+// price, and the remainder rests at the new price under the same id.
+TEST(OrderBookModify, PriceChangeProducesTrades) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 100, 4);
+    book.add_limit(2, Side::Sell, 105, 10);
+    EXPECT_EQ(book.best_ask(), 105);
+
+    auto trades = book.modify(2, 99, 10);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[0].taker_id, 2u);
+    EXPECT_EQ(trades[0].price, 100);  // resting order's price
+    EXPECT_EQ(trades[0].quantity, 4u);
+
+    EXPECT_FALSE(book.contains(1));
+    EXPECT_TRUE(book.contains(2));
+    EXPECT_EQ(book.best_bid(), std::nullopt);
+    EXPECT_EQ(book.best_ask(), 99);
+    EXPECT_EQ(book.volume_at(Side::Sell, 99), 6u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 105), 0u);
+}
+
+// Invalid modifies must leave the order exactly where it was (not cancelled, same priority).
+TEST(OrderBookModify, InvalidPriceOrZeroQuantityLeavesBookUnchanged) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 5);
+    book.add_limit(2, Side::Sell, 100, 5);
+
+    EXPECT_TRUE(book.modify(1, 0, 5).empty());
+    EXPECT_TRUE(book.modify(1, -10, 5).empty());
+    EXPECT_TRUE(book.modify(1, 100, 0).empty());
+
+    EXPECT_EQ(book.order_count(), 2u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 10u);
+    auto trades = book.add_limit(3, Side::Buy, 100, 5);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_EQ(trades[0].maker_id, 1u);  // order 1 kept its place at the front
 }
