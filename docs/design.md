@@ -115,3 +115,54 @@ Write one entry per decision or optimization. Interviewers love this.
     Expect run-to-run variation of roughly ±10% in throughput.
   - Heap allocation from `std::map`, `std::list` and the returned trade vectors is part of every
     number; it is exactly what the week 3 object pool should remove.
+
+### 2026-12-14: ITCH 5.0 streaming decoder, stage 1 (`include/orderbook/itch*.hpp`)
+- **Context:** week 2 rebuilds a book from Nasdaq's 30 Dec 2019 TotalView-ITCH 5.0 file
+  (3.3 GiB gzip, 7.7 GiB raw). Before any book work, the bytes have to be decoded correctly and
+  every anomaly counted. Sources: Nasdaq's *TotalView-ITCH 5.0* spec (message tables, data
+  types) and Nasdaq's *BinaryFILE 1.00* spec (file framing).
+- **File format, confirmed rather than assumed:** the first decompressed bytes are
+  `00 0C 53 ...` (length 12, a System Event) then `00 27 52 ...` (length 39, Stock Directory).
+  That is BinaryFILE: a 2-byte big-endian payload length that does not count itself, then the
+  ITCH message. There is no MoldUDP64/SoupBinTCP header in the file. BinaryFILE says a
+  zero-length message marks the end of the session; this file has none: its last message is
+  System Event `C` (end of messages) at 20:05:00, and the frames consume exactly
+  8,251,407,909 bytes, the whole decompressed file.
+- **Options considered:** decompress to disk and `mmap` the 7.7 GiB file (fastest to parse, but
+  needs the disk space and a separate step); load everything into memory (rejected: the task
+  forbids it and it needs 8 GB of RAM); stream with zlib through a fixed buffer (chosen).
+- **Choice and why:**
+  1. **Three layers, each testable alone.** `ByteSource` produces bytes (`GzipFileSource` uses
+     zlib's `gzread`; `MemorySource` feeds tests). `FrameReader` cuts the stream into frames in
+     one 1 MiB buffer, sliding the unfinished tail to the front before each refill, so memory
+     stays flat (7.5 MB peak RSS for the whole day). `decode()` turns one payload into a struct.
+     Tests swap the gzip file for memory and even feed one byte per read to split every frame.
+  2. **Explicit bounds checks.** `BigEndianReader` checks every read against the payload size
+     with an overflow-safe test (`offset <= size && width <= size - offset`) and sets a sticky
+     failure flag instead of reading past the end. `decode()` also compares the payload length
+     with the spec length first, so a short or long message is classified before any field read.
+  3. **Problems are counted separately, never dropped.** Truncated = known type but fewer bytes
+     than the spec; malformed = known type with extra bytes or an impossible field value (side
+     not `B`/`S`, printable not `Y`/`N`); unsupported = type byte not in the spec. A frame cut
+     off at the end of the data and a corrupt/cut gzip stream are stream-level errors, reported
+     on their own. A cut gzip is reported as an error, not as a clean end of file.
+  4. **Replace (`U`) changes the order's identity.** The original reference number dies and the
+     new one is used by every later message, so the counter's order check erases the old ref and
+     inserts the new one. A message that still uses the old ref is flagged as an unknown ref.
+  5. **`C` keeps the execution price and the printable flag.** Non-printable executions are later
+     included in a bulk cross print, so volume totals must leave them out to avoid counting the
+     shares twice; the counter keeps the two totals apart.
+  6. **Prices stay raw `uint32` Price(4)** (4 implied decimals, $291.52 = 2,915,200). Converting
+     to the book's tick type is a stage 2 decision.
+- **Result (real file, local only):** `./build-rel/ob_itch_stats data/12302019.NASDAQ_ITCH50.gz
+  --ticker AAPL`, Release build, Apple M3 Pro: 268,744,780 messages in 20.1 s (411 MB/s
+  decompressed, 13.4 M msgs/s, zlib inflate is the bottleneck), 7.5 MB peak RSS. 0 truncated,
+  0 malformed, 0 unsupported, 0 timestamp regressions, 18 message types seen, 8,906 Stock
+  Directory symbols. Book messages: A 117,145,568, F 1,485,888, E 5,722,824, C 99,917,
+  X 2,787,676, D 114,360,997, U 21,639,067. AAPL is stock locate 13: 698,744 adds, 60,203 E,
+  340 C (306 printable, 34 non-printable), 1,467 X, 654,457 D, 96,968 U; every E/C/X/D/U
+  referred to a live order and no order was left open at the end of the day.
+- **Known limitations:** trade, cross, NOII and other non-book messages are length-checked and
+  counted but only their header is decoded. The order check is bookkeeping (ref -> shares
+  left), not a book: no price levels or priority yet. Unit tests use hand-built fixtures, so
+  CI never sees the real file; the real-file run above is manual.

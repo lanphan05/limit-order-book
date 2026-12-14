@@ -23,6 +23,15 @@ endif()
 add_library(orderbook src/order_book.cpp)
 target_include_directories(orderbook PUBLIC include)
 
+# ITCH 5.0 decoder + streaming reader. zlib decompresses the .gz file incrementally.
+find_package(ZLIB REQUIRED)
+add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp)
+target_include_directories(itch PUBLIC include)
+target_link_libraries(itch PUBLIC ZLIB::ZLIB)
+
+add_executable(ob_itch_stats apps/itch_stats.cpp)
+target_link_libraries(ob_itch_stats PRIVATE itch)
+
 add_executable(ob_demo apps/demo.cpp)
 target_link_libraries(ob_demo PRIVATE orderbook)
 
@@ -45,6 +54,11 @@ if(OB_BUILD_TESTS)
   target_link_libraries(ob_tests PRIVATE orderbook GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(ob_tests)
+
+  # Decoder tests use small hand-built binary fixtures; the real ITCH file is never needed.
+  add_executable(itch_tests tests/itch_test.cpp)
+  target_link_libraries(itch_tests PRIVATE itch GTest::gtest_main)
+  gtest_discover_tests(itch_tests)
 
   # Small, fast run so CI (including the sanitizer job) checks that the benchmark's replay
   # matches its generator. This is a correctness smoke test, not a performance measurement.

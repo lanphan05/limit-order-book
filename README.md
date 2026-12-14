@@ -27,11 +27,13 @@ system-design question in those interviews.
 | 12 passing unit tests | ✅ |
 | `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
 | Synthetic benchmark (`ob_benchmark`): throughput + p50/p99 latency | ✅ |
-| ITCH parser, ITCH-replay benchmarks, optimizations | ⬜ weeks 2–4 |
+| ITCH 5.0 streaming decoder + message counter (`ob_itch_stats`), stage 1 | ✅ |
+| Rebuild a symbol's book from ITCH, ITCH-replay benchmarks, optimizations | ⬜ weeks 2–4 |
 
 ## Build and run
 
-Requires CMake ≥ 3.20 and a C++20 compiler (GCC 11+, Clang 14+, or Apple Clang 15+).
+Requires CMake ≥ 3.20, a C++20 compiler (GCC 11+, Clang 14+, or Apple Clang 15+) and zlib
+(preinstalled on macOS and on GitHub's Ubuntu runners; `apt install zlib1g-dev` elsewhere).
 GoogleTest is downloaded automatically on first configure.
 
 ```bash
@@ -107,6 +109,24 @@ decompressed messages are a 12-byte System Event `S` with code `O` (start of mes
 03:04:32 a.m., then 39-byte Stock Directory `R` records, which is the ITCH 5.0 layout.
 Local MD5 for reference (not checked against Nasdaq): `23514ef98821448a3f8f4c5b4095f3f5`.
 
+### Counting the messages (`ob_itch_stats`)
+
+Stage 1 of the ITCH work: a streaming decoder. It reads the `.gz` through zlib a block at a time
+(1 MiB frame buffer), so the 7.7 GiB day never sits in memory, and it does not build a book yet.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target ob_itch_stats
+./build/ob_itch_stats data/12302019.NASDAQ_ITCH50.gz --ticker AAPL   # --limit N stops after N messages
+```
+
+It prints the count of every message type (decoded / truncated / malformed), unsupported type
+bytes, stream problems (cut-off frame, gzip error, end-of-session marker), the Stock Directory
+size and, for `--ticker`, the stock locate, per-type counts, execution totals (printable and
+non-printable `C` kept apart) and an order-reference check. Exit code 0 means the file decoded
+cleanly, 2 means it found problems. Results for the sample file are in
+[docs/design.md](docs/design.md).
+
 ### Download and verify (macOS / Linux)
 
 Needs about 3.3 GiB free for the `.gz`, plus about 7.7 GiB more if you decompress it
@@ -139,8 +159,14 @@ include/orderbook/types.hpp       Price, Quantity, OrderId, Side, Order, Trade
 include/orderbook/order_book.hpp  OrderBook interface + design notes
 src/order_book.cpp                Matching engine
 apps/demo.cpp                     Small walkthrough executable
+include/orderbook/itch.hpp        ITCH 5.0 message structs, big-endian reader, decode()
+include/orderbook/itch_stream.hpp Gzip/memory byte sources + BinaryFILE frame reader
+include/orderbook/itch_stats.hpp  One-pass counter: per-type counts, directory, ticker checks
+src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
+apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
+tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)
 ```
@@ -170,8 +196,8 @@ structures, and the point of the project is the measured difference.
 
 ### Week 2 (Dec 21): real market data
 - [x] Download a NASDAQ TotalView-ITCH 5.0 sample (see [Market data](#market-data-nasdaq-totalview-itch-50-sample)).
-- [ ] `src/itch_parser.cpp`: binary parser for Add (A/F), Execute (E/C), Cancel (X),
-      Delete (D), Replace (U). Big-endian, fixed-length messages.
+- [x] Streaming ITCH 5.0 decoder for Add (A/F), Execute (E/C), Cancel (X), Delete (D),
+      Replace (U) and Stock Directory (R), plus `ob_itch_stats` (stage 1).
 - [ ] Rebuild one symbol's book; assert best bid < best ask throughout.
 - [ ] Random order generator to fuzz matching separately from the feed.
 - [ ] `bench/` with Google Benchmark; record baseline throughput and latency.
