@@ -7,3 +7,4 @@ compile_commands.json
 *.gz
 .vscode/
 .idea/
+data/

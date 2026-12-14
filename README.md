@@ -77,6 +77,61 @@ before and after each sampled call. The workload is the same on any compiler (no
 `std::uniform_int_distribution`). Results and limitations are in
 [docs/design.md](docs/design.md). This is **not** an ITCH replay.
 
+## Market data: NASDAQ TotalView-ITCH 5.0 sample
+
+Week 2 replays a real ITCH 5.0 file. The file is **not in Git** (`data/` is in `.gitignore`);
+download it yourself with the commands below.
+
+**What the file is.** TotalView-ITCH is Nasdaq's full-depth, order-by-order market data feed.
+Each file is one whole trading day of binary ITCH 5.0 messages (system events, stock directory,
+add / execute / cancel / delete / replace orders, trades, and so on) for every Nasdaq-listed
+security. Messages are big-endian, and in this file each one is preceded by a 2-byte length.
+It is **historical** data, not current market data.
+
+| | |
+| --- | --- |
+| Source listing | <https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/> (official Nasdaq sample directory) |
+| File | `12302019.NASDAQ_ITCH50.gz` |
+| Format | Nasdaq TotalView-ITCH **5.0** (`ITCH50` in the name), gzip-compressed |
+| Trading date | **Monday, 30 December 2019** (from the `MMDDYYYY` filename prefix; uploaded 31 Dec 2019) |
+| Compressed size | 3,524,013,057 bytes (~3.3 GiB), as listed and as the server's `Content-Length` |
+| Uncompressed size | 8,251,407,909 bytes (~7.7 GiB), measured with `gzip -dc | wc -c` |
+| Checksum | The listing shows `12302019.NASDAQ_ITCH50.gz.md5sum`, but the server returns **404** for it (checked 14 Dec 2026), so no MD5 could be verified. |
+
+Why this file: it is the smallest file in the directory whose name explicitly says
+`NASDAQ_ITCH50`. Other entries are different products or formats (`tvagg.gz`, the `NOII/`
+folder, `S010303-v2.zip`) or are much larger (`S…-v50.txt.gz`, `itch50_…gz`, 4–18 GB).
+
+Verified on 14 Dec 2026: byte size matches the listing, `gzip -t` passes, and the first
+decompressed messages are a 12-byte System Event `S` with code `O` (start of messages) at
+03:04:32 a.m., then 39-byte Stock Directory `R` records, which is the ITCH 5.0 layout.
+Local MD5 for reference (not checked against Nasdaq): `23514ef98821448a3f8f4c5b4095f3f5`.
+
+### Download and verify (macOS / Linux)
+
+Needs about 3.3 GiB free for the `.gz`, plus about 7.7 GiB more if you decompress it
+(you don't have to: a parser can stream it through `gzip -dc` or zlib).
+
+```bash
+mkdir -p data && cd data
+# -C - resumes a partial download; --retry survives a dropped connection
+curl -fL --retry 5 -C - -o 12302019.NASDAQ_ITCH50.gz \
+  "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/12302019.NASDAQ_ITCH50.gz"
+
+# 1. size must match the listing exactly
+stat -f %z 12302019.NASDAQ_ITCH50.gz      # macOS; Linux: stat -c %s ...  -> 3524013057
+
+# 2. gzip integrity check (reads the whole file, checks the CRC32; silent on success)
+gzip -t 12302019.NASDAQ_ITCH50.gz && echo OK
+
+# 3. uncompressed size (gzip -l is wrong for files over 4 GiB, so count the bytes)
+gzip -dc 12302019.NASDAQ_ITCH50.gz | wc -c
+
+# 4. MD5, only if Nasdaq starts serving the .md5sum file again
+curl -fsSL "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/12302019.NASDAQ_ITCH50.gz.md5sum"
+md5 12302019.NASDAQ_ITCH50.gz             # Linux: md5sum
+```
+
 ## Layout
 
 ```
@@ -114,7 +169,7 @@ structures, and the point of the project is the measured difference.
 - [ ] `git init`, push to GitHub, confirm CI is green.
 
 ### Week 2 (Dec 21): real market data
-- [ ] Download a NASDAQ TotalView-ITCH 5.0 sample (emi.nasdaq.com/ITCH).
+- [x] Download a NASDAQ TotalView-ITCH 5.0 sample (see [Market data](#market-data-nasdaq-totalview-itch-50-sample)).
 - [ ] `src/itch_parser.cpp`: binary parser for Add (A/F), Execute (E/C), Cancel (X),
       Delete (D), Replace (U). Big-endian, fixed-length messages.
 - [ ] Rebuild one symbol's book; assert best bid < best ask throughout.
