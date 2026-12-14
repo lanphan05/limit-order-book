@@ -227,3 +227,39 @@ TEST(OrderBookModify, InvalidPriceOrZeroQuantityLeavesBookUnchanged) {
     ASSERT_EQ(trades.size(), 1u);
     EXPECT_EQ(trades[0].maker_id, 1u);  // order 1 kept its place at the front
 }
+
+// A price change is a replacement: moved to a level that already has an order, it queues
+// behind that order, and moving back does not restore its original priority either.
+TEST(OrderBookModify, PriceChangeReplacementLosesPriority) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 100, 5);
+    book.add_limit(2, Side::Buy, 100, 5);
+    book.add_limit(3, Side::Buy, 99, 5);
+
+    EXPECT_TRUE(book.modify(1, 99, 5).empty());  // 1 now queues behind 3 at 99
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 5u);
+    EXPECT_EQ(book.volume_at(Side::Buy, 99), 10u);
+    EXPECT_TRUE(book.modify(1, 100, 5).empty());  // back to 100, now behind 2
+
+    auto trades = book.add_market(4, Side::Sell, 10);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].maker_id, 2u);
+    EXPECT_EQ(trades[1].maker_id, 1u);
+    EXPECT_TRUE(book.contains(3));
+    EXPECT_EQ(book.order_count(), 1u);
+}
+
+// Same price and same quantity changes nothing: no trades and the order keeps its place.
+TEST(OrderBookModify, SamePriceSameQuantityIsNoOp) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 5);
+    book.add_limit(2, Side::Sell, 100, 5);
+
+    EXPECT_TRUE(book.modify(1, 100, 5).empty());
+    EXPECT_EQ(book.order_count(), 2u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 10u);
+
+    auto trades = book.add_limit(3, Side::Buy, 100, 5);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+}
