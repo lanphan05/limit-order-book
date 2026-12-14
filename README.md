@@ -26,7 +26,8 @@ system-design question in those interviews.
 | `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
 | 12 passing unit tests | ✅ |
 | `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
-| ITCH parser, benchmarks, optimizations | ⬜ weeks 2–4 |
+| Synthetic benchmark (`ob_benchmark`): throughput + p50/p99 latency | ✅ |
+| ITCH parser, ITCH-replay benchmarks, optimizations | ⬜ weeks 2–4 |
 
 ## Build and run
 
@@ -44,6 +45,38 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=ON
 cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
+## Benchmark
+
+`ob_benchmark` replays a deterministic synthetic stream of limit adds, cancels and modifies.
+Always measure a **Release** build (the program prints a warning if it is not optimized).
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target ob_benchmark
+./build/ob_benchmark                                   # 1,000,000 ops, seed 20261214
+./build/ob_benchmark --orders 5000000 --seed 1 --sample-every 10
+```
+
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `--orders N` | total operations (adds + cancels + modifies) | 1,000,000 |
+| `--seed S` | `std::mt19937_64` seed | 20261214 |
+| `--sample-every K` | time every K-th operation in the latency run | 1 (every op) |
+
+**Workload.** Prices are integer ticks clamped to 99,000..101,000 (starting mid 100,000); new
+order quantities are 1..100. Intended mix: 45% adds (20% of them priced 0..4 ticks through the
+opposite best so they trade, the rest 0..49 ticks behind it so they rest), 30% cancels, 25%
+modifies split evenly between quantity decrease, quantity increase (+1..50) and a 1..10 tick
+price change. The generator runs its own copy of the book so every cancel and modify targets
+an order that is still resting (fills included); the realised counts are printed.
+
+**What is timed.** Workload generation, random numbers, printing and percentile sorting are
+all outside the timed regions. After one untimed warm-up pass, a throughput run times the whole
+loop with one clock read at each end, and a separate latency run reads `steady_clock` right
+before and after each sampled call. The workload is the same on any compiler (no
+`std::uniform_int_distribution`). Results and limitations are in
+[docs/design.md](docs/design.md). This is **not** an ITCH replay.
+
 ## Layout
 
 ```
@@ -51,6 +84,7 @@ include/orderbook/types.hpp       Price, Quantity, OrderId, Side, Order, Trade
 include/orderbook/order_book.hpp  OrderBook interface + design notes
 src/order_book.cpp                Matching engine
 apps/demo.cpp                     Small walkthrough executable
+apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)

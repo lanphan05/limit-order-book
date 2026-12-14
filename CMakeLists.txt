@@ -26,6 +26,10 @@ target_include_directories(orderbook PUBLIC include)
 add_executable(ob_demo apps/demo.cpp)
 target_link_libraries(ob_demo PRIVATE orderbook)
 
+# Synthetic benchmark. Build with -DCMAKE_BUILD_TYPE=Release for meaningful numbers.
+add_executable(ob_benchmark apps/benchmark.cpp)
+target_link_libraries(ob_benchmark PRIVATE orderbook)
+
 if(OB_BUILD_TESTS)
   include(FetchContent)
   FetchContent_Declare(
@@ -41,4 +45,8 @@ if(OB_BUILD_TESTS)
   target_link_libraries(ob_tests PRIVATE orderbook GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(ob_tests)
+
+  # Small, fast run so CI (including the sanitizer job) checks that the benchmark's replay
+  # matches its generator. This is a correctness smoke test, not a performance measurement.
+  add_test(NAME benchmark_smoke COMMAND ob_benchmark --orders 20000 --seed 7 --sample-every 3)
 endif()
