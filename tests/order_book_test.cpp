@@ -263,3 +263,268 @@ TEST(OrderBookModify, SamePriceSameQuantityIsNoOp) {
     ASSERT_EQ(trades.size(), 1u);
     EXPECT_EQ(trades[0].maker_id, 1u);
 }
+
+// ---------------------------------------------------------------------------
+// Edge cases: empty book
+// ---------------------------------------------------------------------------
+
+// A market order with nothing to trade against produces no trades and never rests,
+// on either side.
+TEST(OrderBookEdge, MarketOrderOnEmptyBookDoesNothing) {
+    OrderBook book;
+    EXPECT_TRUE(book.add_market(1, Side::Buy, 10).empty());
+    EXPECT_TRUE(book.add_market(2, Side::Sell, 10).empty());
+    EXPECT_EQ(book.order_count(), 0u);
+    EXPECT_FALSE(book.contains(1));
+    EXPECT_FALSE(book.contains(2));
+    EXPECT_FALSE(book.best_bid().has_value());
+    EXPECT_FALSE(book.best_ask().has_value());
+}
+
+// Queries and cancels on an empty book are safe and report "nothing there".
+TEST(OrderBookEdge, QueriesOnEmptyBookAreSafe) {
+    OrderBook book;
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 0u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 0u);
+    EXPECT_FALSE(book.cancel(1));
+    EXPECT_TRUE(book.modify(1, 100, 5).empty());
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
+// A market order only trades against the opposite side: a resting bid does not stop a
+// market buy from finding an empty ask side.
+TEST(OrderBookEdge, MarketOrderIgnoresOwnSide) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 100, 5);
+    EXPECT_TRUE(book.add_market(2, Side::Buy, 5).empty());
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 5u);
+    EXPECT_EQ(book.order_count(), 1u);
+}
+
+// After a book is traded down to empty, every level is gone (no empty levels left behind
+// to fool best_bid/best_ask), and the book works normally when orders arrive again.
+TEST(OrderBookEdge, BookDrainedToEmptyThenReused) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 5);
+    book.add_limit(2, Side::Sell, 101, 5);
+    auto trades = book.add_market(3, Side::Buy, 10);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(book.order_count(), 0u);
+    EXPECT_FALSE(book.best_ask().has_value());
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 0u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 101), 0u);
+
+    EXPECT_TRUE(book.add_limit(4, Side::Buy, 99, 3).empty());
+    EXPECT_TRUE(book.add_limit(5, Side::Sell, 102, 3).empty());
+    EXPECT_EQ(book.best_bid(), 99);
+    EXPECT_EQ(book.best_ask(), 102);
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases: many orders at one price
+// ---------------------------------------------------------------------------
+
+// 1,000 orders at one level fill strictly in arrival order, and a partial fill stops at
+// the right order. Catches any FIFO bug that only shows up with a long queue.
+TEST(OrderBookEdge, ManyOrdersAtOnePriceFillInArrivalOrder) {
+    OrderBook book;
+    constexpr ob::OrderId kOrders = 1000;
+    for (ob::OrderId id = 1; id <= kOrders; ++id) {
+        ASSERT_TRUE(book.add_limit(id, Side::Sell, 100, 2).empty());
+    }
+    EXPECT_EQ(book.order_count(), kOrders);
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 2000u);
+
+    // 1,001 lots: orders 1..500 fill completely, order 501 fills 1 of its 2.
+    auto trades = book.add_limit(5000, Side::Buy, 100, 1001);
+    ASSERT_EQ(trades.size(), 501u);
+    for (std::size_t i = 0; i < trades.size(); ++i) {
+        EXPECT_EQ(trades[i].maker_id, i + 1) << "trade " << i;
+        EXPECT_EQ(trades[i].price, 100);
+    }
+    EXPECT_EQ(trades.back().quantity, 1u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 999u);
+    EXPECT_EQ(book.order_count(), 500u);  // 501..1000; the buyer was filled completely
+    EXPECT_FALSE(book.contains(5000));
+}
+
+// Cancelling orders from the front, middle and back of a long queue removes exactly those
+// orders; everyone else keeps their relative order.
+TEST(OrderBookEdge, CancelsInsideLongQueueKeepFifoOfTheRest) {
+    OrderBook book;
+    for (ob::OrderId id = 1; id <= 10; ++id) book.add_limit(id, Side::Buy, 100, 1);
+    EXPECT_TRUE(book.cancel(1));   // front
+    EXPECT_TRUE(book.cancel(5));   // middle
+    EXPECT_TRUE(book.cancel(10));  // back
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 7u);
+
+    auto trades = book.add_market(99, Side::Sell, 7);
+    ASSERT_EQ(trades.size(), 7u);
+    const ob::OrderId expected[] = {2, 3, 4, 6, 7, 8, 9};
+    for (std::size_t i = 0; i < 7; ++i) EXPECT_EQ(trades[i].maker_id, expected[i]);
+    EXPECT_FALSE(book.best_bid().has_value());  // level removed once its last order went
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases: full versus partial fills
+// ---------------------------------------------------------------------------
+
+// Equal sizes: one trade, both orders done, the level disappears, nothing rests.
+TEST(OrderBookEdge, ExactFullFillRemovesBothOrders) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 100, 7);
+    auto trades = book.add_limit(2, Side::Sell, 100, 7);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[0].taker_id, 2u);
+    EXPECT_EQ(trades[0].quantity, 7u);
+    EXPECT_EQ(book.order_count(), 0u);
+    EXPECT_FALSE(book.best_bid().has_value());
+    EXPECT_FALSE(book.best_ask().has_value());
+}
+
+// A partially filled maker stays at the FRONT of its level: the next taker hits it first,
+// before orders that arrived after it. (Partial fills must not cost time priority.)
+TEST(OrderBookEdge, PartiallyFilledMakerKeepsPriority) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 10);
+    book.add_limit(2, Side::Sell, 100, 10);
+    book.add_limit(3, Side::Buy, 100, 4);  // 1 has 6 left
+
+    auto trades = book.add_limit(4, Side::Buy, 100, 8);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[0].quantity, 6u);  // the rest of order 1
+    EXPECT_EQ(trades[1].maker_id, 2u);
+    EXPECT_EQ(trades[1].quantity, 2u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 8u);
+}
+
+// One taker can fully fill some makers and partially fill the last one. Quantities across
+// all trades add up to the taker's size, and the last maker's remainder is correct.
+TEST(OrderBookEdge, TakerFullyFilledAcrossMakersLastOnePartial) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 101, 3);
+    book.add_limit(2, Side::Buy, 100, 3);
+    book.add_limit(3, Side::Buy, 100, 3);
+
+    auto trades = book.add_limit(4, Side::Sell, 100, 5);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[0].price, 101);
+    EXPECT_EQ(trades[0].quantity, 3u);
+    EXPECT_EQ(trades[1].maker_id, 2u);
+    EXPECT_EQ(trades[1].price, 100);
+    EXPECT_EQ(trades[1].quantity, 2u);
+    EXPECT_FALSE(book.contains(4));  // taker fully filled, nothing rests
+    EXPECT_EQ(book.best_ask(), std::nullopt);
+    EXPECT_EQ(book.best_bid(), 100);
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 4u);  // 1 left on order 2, 3 on order 3
+}
+
+// A partially filled limit taker rests its remainder under its own id; it is a normal
+// resting order afterwards (it can be cancelled).
+TEST(OrderBookEdge, PartiallyFilledTakerRemainderIsCancellable) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 3);
+    auto trades = book.add_limit(2, Side::Buy, 100, 10);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_TRUE(book.contains(2));
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 7u);
+    EXPECT_TRUE(book.cancel(2));
+    EXPECT_EQ(book.order_count(), 0u);
+    EXPECT_FALSE(book.best_bid().has_value());
+}
+
+// A market order larger than the whole opposite side sweeps every level, then the
+// remainder is dropped (it is not added to the book under its id).
+TEST(OrderBookEdge, MarketOrderPartiallyFilledDropsRemainder) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 2);
+    book.add_limit(2, Side::Sell, 105, 3);
+    auto trades = book.add_market(3, Side::Buy, 50);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].price, 100);
+    EXPECT_EQ(trades[1].price, 105);  // market orders have no limit price
+    EXPECT_EQ(trades[0].quantity + trades[1].quantity, 5u);
+    EXPECT_FALSE(book.contains(3));
+    EXPECT_EQ(book.order_count(), 0u);
+    EXPECT_FALSE(book.best_bid().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases: modify that trades across several levels
+// ---------------------------------------------------------------------------
+
+// Repricing a resting buy through three ask levels: it sweeps the two levels its new
+// price reaches (best first, each at the maker's price), rests the remainder at its new
+// price under the same id, and leaves the level beyond its limit untouched.
+TEST(OrderBookEdge, ModifySweepsMultipleLevelsThenRests) {
+    OrderBook book;
+    book.add_limit(1, Side::Sell, 100, 5);
+    book.add_limit(2, Side::Sell, 101, 5);
+    book.add_limit(3, Side::Sell, 101, 5);
+    book.add_limit(4, Side::Sell, 102, 5);
+    book.add_limit(10, Side::Buy, 95, 5);
+
+    auto trades = book.modify(10, 101, 18);
+    ASSERT_EQ(trades.size(), 3u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[0].price, 100);
+    EXPECT_EQ(trades[1].maker_id, 2u);
+    EXPECT_EQ(trades[1].price, 101);
+    EXPECT_EQ(trades[2].maker_id, 3u);
+    EXPECT_EQ(trades[2].price, 101);
+    for (const auto& t : trades) {
+        EXPECT_EQ(t.taker_id, 10u);
+        EXPECT_EQ(t.quantity, 5u);
+    }
+
+    EXPECT_TRUE(book.contains(10));
+    EXPECT_EQ(book.best_bid(), 101);  // 3 left over, at the new price
+    EXPECT_EQ(book.volume_at(Side::Buy, 101), 3u);
+    EXPECT_EQ(book.volume_at(Side::Buy, 95), 0u);  // old level is gone
+    EXPECT_EQ(book.best_ask(), 102);
+    EXPECT_EQ(book.volume_at(Side::Sell, 102), 5u);
+}
+
+// A sell repriced down through every bid level is fully filled: it never rests, and both
+// sides of the book end up empty.
+TEST(OrderBookEdge, ModifyFullyFilledAcrossLevelsLeavesNothingResting) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 100, 4);
+    book.add_limit(2, Side::Buy, 99, 4);
+    book.add_limit(3, Side::Buy, 98, 2);
+    book.add_limit(10, Side::Sell, 110, 10);
+
+    auto trades = book.modify(10, 98, 10);
+    ASSERT_EQ(trades.size(), 3u);
+    EXPECT_EQ(trades[0].price, 100);
+    EXPECT_EQ(trades[1].price, 99);
+    EXPECT_EQ(trades[2].price, 98);
+    EXPECT_EQ(trades[2].quantity, 2u);
+    EXPECT_FALSE(book.contains(10));
+    EXPECT_EQ(book.order_count(), 0u);
+    EXPECT_FALSE(book.best_bid().has_value());
+    EXPECT_FALSE(book.best_ask().has_value());
+}
+
+// The modifying order trades only against the opposite side, never its own: orders on
+// its own side keep their places, and its own old level is cleaned up.
+TEST(OrderBookEdge, ModifyAcrossLevelsDoesNotTouchOwnSide) {
+    OrderBook book;
+    book.add_limit(1, Side::Buy, 99, 5);   // same side, other level
+    book.add_limit(2, Side::Buy, 98, 5);   // the order we will move
+    book.add_limit(3, Side::Sell, 100, 2);
+    book.add_limit(4, Side::Sell, 101, 2);
+
+    auto trades = book.modify(2, 101, 5);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].maker_id, 3u);
+    EXPECT_EQ(trades[1].maker_id, 4u);
+    EXPECT_EQ(book.volume_at(Side::Buy, 99), 5u);  // order 1 untouched
+    EXPECT_EQ(book.volume_at(Side::Buy, 98), 0u);
+    EXPECT_EQ(book.volume_at(Side::Buy, 101), 1u);
+    EXPECT_EQ(book.best_bid(), 101);
+    EXPECT_FALSE(book.best_ask().has_value());
+}
