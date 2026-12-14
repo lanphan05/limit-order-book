@@ -1,0 +1,121 @@
+#include "orderbook/order_book.hpp"
+
+#include <algorithm>
+
+namespace ob {
+
+namespace {
+
+bool crosses(Side taker_side, Price taker_price, Price level_price) {
+    return taker_side == Side::Buy ? level_price <= taker_price : level_price >= taker_price;
+}
+
+}  // namespace
+
+template <typename Book>
+void OrderBook::match(Order& taker, Book& book, bool is_market, std::vector<Trade>& trades) {
+    while (taker.quantity > 0 && !book.empty()) {
+        auto level_it = book.begin();  // best price on the opposite side
+        if (!is_market && !crosses(taker.side, taker.price, level_it->first)) break;
+
+        Level& level = level_it->second;
+        while (taker.quantity > 0 && !level.empty()) {
+            Order& maker = level.front();  // oldest order at this price = time priority
+            const Quantity fill = std::min(taker.quantity, maker.quantity);
+            trades.push_back({maker.id, taker.id, maker.price, fill});
+            taker.quantity -= fill;
+            maker.quantity -= fill;
+            if (maker.quantity == 0) {
+                index_.erase(maker.id);
+                level.pop_front();
+            }
+        }
+        if (level.empty()) book.erase(level_it);
+    }
+}
+
+void OrderBook::rest(const Order& order) {
+    Level* level = order.side == Side::Buy ? &bids_[order.price] : &asks_[order.price];
+    level->push_back(order);
+    index_[order.id] = Locator{order.side, order.price, std::prev(level->end())};
+}
+
+std::vector<Trade> OrderBook::add_limit(OrderId id, Side side, Price price, Quantity quantity) {
+    std::vector<Trade> trades;
+    if (quantity == 0 || index_.contains(id)) return trades;
+
+    Order taker{id, side, price, quantity};
+    if (side == Side::Buy) {
+        match(taker, asks_, /*is_market=*/false, trades);
+    } else {
+        match(taker, bids_, /*is_market=*/false, trades);
+    }
+    if (taker.quantity > 0) rest(taker);
+    return trades;
+}
+
+std::vector<Trade> OrderBook::add_market(OrderId id, Side side, Quantity quantity) {
+    std::vector<Trade> trades;
+    if (quantity == 0) return trades;
+
+    Order taker{id, side, /*price=*/0, quantity};
+    if (side == Side::Buy) {
+        match(taker, asks_, /*is_market=*/true, trades);
+    } else {
+        match(taker, bids_, /*is_market=*/true, trades);
+    }
+    return trades;
+}
+
+bool OrderBook::cancel(OrderId id) {
+    auto found = index_.find(id);
+    if (found == index_.end()) return false;
+
+    const Locator loc = found->second;
+    index_.erase(found);
+
+    auto erase_from = [&](auto& book) {
+        auto level_it = book.find(loc.price);
+        level_it->second.erase(loc.it);
+        if (level_it->second.empty()) book.erase(level_it);
+    };
+    if (loc.side == Side::Buy) {
+        erase_from(bids_);
+    } else {
+        erase_from(asks_);
+    }
+    return true;
+}
+
+std::vector<Trade> OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity) {
+    // TODO(week 1): implement. See the header for the priority rules to follow.
+    // Hint: a same-price quantity decrease can edit loc.it->quantity in place;
+    // everything else is cancel(id) followed by add_limit(...).
+    (void)id;
+    (void)new_price;
+    (void)new_quantity;
+    return {};
+}
+
+std::optional<Price> OrderBook::best_bid() const {
+    if (bids_.empty()) return std::nullopt;
+    return bids_.begin()->first;
+}
+
+std::optional<Price> OrderBook::best_ask() const {
+    if (asks_.empty()) return std::nullopt;
+    return asks_.begin()->first;
+}
+
+Quantity OrderBook::volume_at(Side side, Price price) const {
+    auto sum = [price](const auto& book) -> Quantity {
+        auto it = book.find(price);
+        if (it == book.end()) return 0;
+        Quantity total = 0;
+        for (const Order& o : it->second) total += o.quantity;
+        return total;
+    };
+    return side == Side::Buy ? sum(bids_) : sum(asks_);
+}
+
+}  // namespace ob
