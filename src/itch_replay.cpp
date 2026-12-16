@@ -51,6 +51,7 @@ const StockDirectory* FeedState::observe(const Message& msg) {
     if (h == nullptr) return nullptr;
     last_ts_ = h->timestamp_ns;
     if (const auto* s = std::get_if<SystemEvent>(&msg)) {
+        system_events_.push_back({s->event_code, h->timestamp_ns});
         if (s->event_code == 'Q') phase_ = MarketPhase::RegularHours;
         if (s->event_code == 'M') phase_ = MarketPhase::PostMarket;
         return nullptr;
@@ -70,6 +71,41 @@ void FeedState::reset() {
     phase_ = MarketPhase::PreMarket;
     last_ts_ = 0;
     results_.fill(0);
+    system_events_.clear();
+}
+
+// ---------------------------------------------------------------------------------------------
+// PendingMessages
+// ---------------------------------------------------------------------------------------------
+bool PendingMessages::hold(std::uint16_t locate, const Message& msg, MarketPhase phase) {
+    if (held_ >= capacity_) {
+        ++overflow_;
+        return false;
+    }
+    by_locate_[locate].push_back({msg, phase});
+    ++held_;
+    return true;
+}
+
+std::vector<PendingMessages::Item> PendingMessages::release(std::uint16_t locate) {
+    auto it = by_locate_.find(locate);
+    if (it == by_locate_.end()) return {};
+    std::vector<Item> out = std::move(it->second);
+    by_locate_.erase(it);
+    held_ -= out.size();
+    return out;
+}
+
+std::uint64_t PendingMessages::discard_all() {
+    const std::uint64_t n = held_;
+    by_locate_.clear();
+    held_ = 0;
+    return n;
+}
+
+void PendingMessages::reset() {
+    discard_all();
+    overflow_ = 0;
 }
 
 std::uint64_t FeedState::invalid_symbols() const {
@@ -100,10 +136,36 @@ void SymbolBook::apply(const Message& msg, MarketPhase phase,
         on_delete(*d);
     } else if (const auto* u = std::get_if<OrderReplace>(&msg)) {
         on_replace(*u);
+    } else if (const auto* t = std::get_if<StockTradingAction>(&msg)) {
+        on_trading_action(*t);
+        return;  // market state only: the book itself is unchanged
     } else {
-        return;  // trades, halts, etc. for this stock: counted, the book is unchanged
+        return;  // trades, NOII, etc. for this stock: counted, the book is unchanged
     }
     check_top_of_book(h->timestamp_ns, phase);
+}
+
+void SymbolBook::on_trading_action(const StockTradingAction& t) {
+    ++stats_.trading_actions;
+    if (normalize_symbol(t.stock).symbol != symbol_) ++stats_.symbol_mismatch;
+    if (t.trading_state == trading_state_) return;  // repeated state: not a transition
+    switch (t.trading_state) {
+        case 'H':
+            ++stats_.halts;
+            break;
+        case 'P':
+            ++stats_.pauses;
+            break;
+        case 'Q':
+            ++stats_.quotation_only;
+            break;
+        case 'T':
+            if (trading_state_ != 0) ++stats_.resumes;  // the first 'T' of the day is no resume
+            break;
+        default:
+            break;  // decode() rejects any other value
+    }
+    trading_state_ = t.trading_state;
 }
 
 void SymbolBook::on_add(const AddOrder& a) {
@@ -153,6 +215,7 @@ void SymbolBook::on_execution(const Header& h, std::uint64_t ref, Quantity share
     const Side side = resting != nullptr ? resting->side : Side::Buy;
     const Price resting_price = resting != nullptr ? resting->price : 0;
     if (!reduce(ref, shares)) return;
+    if (trading_state_ == 'H' || trading_state_ == 'P') ++stats_.executions_while_halted;
 
     Execution ex;
     ex.timestamp_ns = h.timestamp_ns;
@@ -224,27 +287,53 @@ void SymbolBook::check_top_of_book(std::uint64_t ts, MarketPhase phase) {
 // ---------------------------------------------------------------------------------------------
 // Replayer (one ticker)
 // ---------------------------------------------------------------------------------------------
-Replayer::Replayer(std::string ticker) : book_(std::move(ticker), 0) {}
+Replayer::Replayer(std::string ticker, std::size_t pending_capacity)
+    : book_(std::move(ticker), 0), pending_(pending_capacity) {}
 
 bool Replayer::on_message(const Message& msg) {
+    // 1. Market-wide messages (System Event, Stock Directory) are always processed, whatever
+    //    stock is selected: they carry locate 0 or define locates.
     if (const StockDirectory* r = feed_.observe(msg)) {
-        // Added entries are unique per symbol and per locate, so this matches at most once.
-        if (!locate_ && normalize_symbol(r->stock).symbol == book_.symbol()) {
-            locate_ = r->header.stock_locate;
-            book_.set_locate(*locate_);
+        if (locate_) return false;  // already resolved: a new entry is another stock
+        const std::uint16_t locate = r->header.stock_locate;
+        if (normalize_symbol(r->stock).symbol == book_.symbol()) {
+            // Resolved. Cache the locate, then apply what arrived for it before its entry,
+            // in the original order, before any later message.
+            locate_ = locate;
+            book_.set_locate(locate);
+            for (auto& item : pending_.release(locate)) {
+                book_.apply(item.msg, item.phase, &execution_listener);
+                book_.count_pending_applied();
+            }
+            pending_discarded_ += pending_.discard_all();  // the rest are other stocks
+        } else {
+            // This locate is another stock: anything held for it is not ours.
+            pending_discarded_ += pending_.release(locate).size();
         }
         return false;
     }
-    // An R that failed validation is consumed here too: it is not a message for a stock.
-    if (std::holds_alternative<StockDirectory>(msg)) return false;
+    if (std::holds_alternative<StockDirectory>(msg)) return false;  // rejected R entry
     const Header* h = header_of(msg);
-    if (h == nullptr || h->stock_locate == 0) return false;  // locate 0: market-wide
-    if (!locate_ || h->stock_locate != *locate_) {
-        ++other_stock_messages_;
-        return false;
+    if (h == nullptr || h->stock_locate == 0) return false;  // market-wide (e.g. 'S', 'W')
+
+    // 2-3. Stock-specific: compare the message's locate with the cached one.
+    if (locate_) {
+        if (h->stock_locate != *locate_) {
+            ++other_stock_messages_;
+            return false;
+        }
+        // 4-5. Forward to the selected stock's book.
+        book_.apply(msg, feed_.phase(), &execution_listener);
+        return true;
     }
-    book_.apply(msg, feed_.phase(), &execution_listener);
-    return true;
+    // Not resolved yet. A locate the directory already gives to another stock is not ours;
+    // a locate with no entry yet might be, so hold the message instead of losing it.
+    if (feed_.directory().symbol(h->stock_locate)) {
+        ++other_stock_messages_;
+    } else {
+        pending_.hold(h->stock_locate, msg, feed_.phase());
+    }
+    return false;
 }
 
 bool Replayer::check_invariants(std::string* error) const {
@@ -255,13 +344,16 @@ void Replayer::reset() {
     feed_.reset();
     book_ = SymbolBook(book_.symbol(), 0);
     locate_.reset();
+    pending_.reset();
     other_stock_messages_ = 0;
+    pending_discarded_ = 0;
 }
 
 // ---------------------------------------------------------------------------------------------
 // MultiReplayer (every stock, one book each)
 // ---------------------------------------------------------------------------------------------
-MultiReplayer::MultiReplayer() : books_(std::size_t{1} << 16) {}
+MultiReplayer::MultiReplayer(std::size_t pending_capacity)
+    : books_(std::size_t{1} << 16), pending_(pending_capacity) {}
 
 bool MultiReplayer::on_message(const Message& msg) {
     if (const StockDirectory* r = feed_.observe(msg)) {
@@ -271,6 +363,11 @@ bool MultiReplayer::on_message(const Message& msg) {
         books_[locate] =
             std::make_unique<SymbolBook>(std::string(normalize_symbol(r->stock).symbol), locate);
         ++symbol_count_;
+        // Apply what arrived for this locate before its entry, in the original order.
+        for (auto& item : pending_.release(locate)) {
+            books_[locate]->apply(item.msg, item.phase, &execution_listener);
+            books_[locate]->count_pending_applied();
+        }
         return false;
     }
     if (std::holds_alternative<StockDirectory>(msg)) return false;  // rejected R, see FeedState
@@ -279,6 +376,7 @@ bool MultiReplayer::on_message(const Message& msg) {
     SymbolBook* book = books_[h->stock_locate].get();
     if (book == nullptr) {
         ++unregistered_;
+        pending_.hold(h->stock_locate, msg, feed_.phase());
         return false;
     }
     book->apply(msg, feed_.phase(), &execution_listener);
@@ -290,6 +388,7 @@ void MultiReplayer::reset() {
     for (auto& b : books_) b.reset();
     symbol_count_ = 0;
     unregistered_ = 0;
+    pending_.reset();
 }
 
 const SymbolBook* MultiReplayer::find(std::string_view symbol) const {

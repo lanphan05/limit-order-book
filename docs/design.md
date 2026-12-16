@@ -400,3 +400,30 @@ Write one entry per decision or optimization. Interviewers love this.
   not in the feed after a full read (exit 3); not in the first N frames with `--limit`
   (exit 3, "more may follow"); not by the open with `--stop-at-open` (exit 3); the feed ended
   early, truncated or a gzip error (exit 2). Similar symbols are suggested in each case.
+
+### 2026-12-16: Step 4.5: filtering market events
+- **Pipeline** (the "replay engine" of the step is `SymbolBook`, which owns the `OrderBook`):
+  `replay()` reads frames in feed order -> `decode()` -> `Replayer::on_message` (filter) ->
+  `SymbolBook::apply` -> `OrderBook`. Nothing is reordered or batched, so the book sees the
+  feed's own order.
+- **Market-wide first, independent of the filter.** System Event (`S`, locate 0) and Stock
+  Directory (`R`) messages go to `FeedState` before any stock filtering. Every System Event
+  is kept with its time (`'O'` start of messages, `'S'` system hours, `'Q'` market open, `'M'`
+  close, `'E'`, `'C'` end of messages); `Q`/`M` set the market phase used to label
+  locked/crossed counts. A message with locate 0 is never counted as "another stock".
+- **Stock-specific: read locate, compare, skip or forward.** Once resolved, the cached 16-bit
+  locate is compared with each message's locate; others are counted and skipped, matches go
+  to `SymbolBook::apply`: A/F `add_resting`, E/C/X `reduce`, D `cancel`, U `replace`.
+- **`H` (Stock Trading Action) is now decoded** (25 bytes: Stock at 11, Trading State at 19,
+  Reserved at 20, Reason at 21; a state other than `H`/`P`/`Q`/`T` is Malformed). The
+  selected stock's book tracks its state and counts halts, pauses, quotation-only periods and
+  resumes. Orders may be entered and cancelled during a halt, so the book keeps applying them;
+  an execution while halted or paused is applied (ITCH says it happened) but flagged.
+- **Messages before their stock's directory entry.** Previously they were dropped, which would
+  lose history: an add dropped there turns every later execute/delete of it into an "unknown
+  ref". Now a message whose locate has no entry yet is held (`PendingMessages`, per locate,
+  in arrival order, with the market phase it arrived in). When the entry arrives: for the
+  selected ticker the held messages are applied first, in order, then the stream continues;
+  for another stock they are dropped and counted. The buffer is bounded (1,000,000 messages by
+  default); overflow is counted and makes the run's exit code nonzero. A locate that the
+  directory already gives to another stock is skipped at once, never held.

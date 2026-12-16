@@ -84,7 +84,19 @@ struct ReplayStats {
     std::uint64_t duplicate_add_ref = 0;   // A/F for a ref already resting
     std::uint64_t invalid_add = 0;         // A/F/U with price 0 or zero shares
     std::uint64_t replace_ref_reused = 0;  // U whose new ref is already resting
-    std::uint64_t symbol_mismatch = 0;     // A/F whose Stock field disagrees with the directory
+    std::uint64_t symbol_mismatch = 0;     // A/F/H whose Stock field disagrees with the directory
+
+    // Stock Trading Action ('H'): messages and entries into each state.
+    std::uint64_t trading_actions = 0;
+    std::uint64_t halts = 0;           // entries into 'H' (halted)
+    std::uint64_t pauses = 0;          // entries into 'P' (paused)
+    std::uint64_t quotation_only = 0;  // entries into 'Q' (quotation only, e.g. before a cross)
+    std::uint64_t resumes = 0;         // entries into 'T' (trading) after another state
+    std::uint64_t executions_while_halted = 0;  // E/C while 'H' or 'P': should not happen
+
+    // Applied late: messages for this stock that arrived before its Stock Directory entry,
+    // held and replayed in their original order once the entry arrived.
+    std::uint64_t applied_from_pending = 0;
 
     // Book state after each applied message. Locked: best bid == best ask. Crossed: bid > ask.
     std::uint64_t locked[3] = {0, 0, 0};  // indexed by MarketPhase
@@ -112,9 +124,10 @@ class SymbolBook {
     SymbolBook(std::string symbol, std::uint16_t locate)
         : symbol_(std::move(symbol)), locate_(locate) {}
 
-    // Applies one message of this stock: A/F/E/C/X/D/U change the book, anything else (trades,
-    // halts, ...) is only counted. `phase` labels locked/crossed counts. `listener` (may be
-    // null) is called for every E and C that executed shares.
+    // Applies one message of this stock: A/F/E/C/X/D/U change the book, H updates the stock's
+    // trading state, anything else (trades, NOII, ...) is only counted. `phase` labels
+    // locked/crossed counts. `listener` (may be null) is called for every E and C that executed
+    // shares.
     void apply(const Message& msg, MarketPhase phase,
                const std::function<void(const Execution&)>* listener);
 
@@ -123,8 +136,13 @@ class SymbolBook {
     const std::string& symbol() const { return symbol_; }
     std::uint16_t locate() const { return locate_; }
     void set_locate(std::uint16_t locate) { locate_ = locate; }
+    // Latest Stock Trading Action state: 'T' trading, 'H' halted, 'P' paused, 'Q' quotation
+    // only; 0 before the first H message.
+    char trading_state() const { return trading_state_; }
+    void count_pending_applied() { ++stats_.applied_from_pending; }
 
   private:
+    void on_trading_action(const StockTradingAction& t);
     void on_add(const AddOrder& a);
     void on_execution(const Header& h, std::uint64_t ref, Quantity shares, std::uint64_t match,
                       bool with_price, bool printable, std::uint32_t price4,
@@ -140,6 +158,47 @@ class SymbolBook {
     std::uint16_t locate_;
     OrderBook book_;
     ReplayStats stats_;
+    char trading_state_ = 0;
+};
+
+// Stock messages whose stock locate has no Stock Directory entry yet. They cannot be routed, but
+// dropping them would lose history (an add dropped now makes every later execute of it an
+// "unknown ref"). So they are held, per locate and in arrival order, and handed back when the
+// locate's entry arrives. Capacity is bounded; what does not fit is counted, never hidden.
+class PendingMessages {
+  public:
+    struct Item {
+        Message msg;
+        MarketPhase phase;  // market phase when the message arrived (for locked/crossed labels)
+    };
+
+    explicit PendingMessages(std::size_t capacity) : capacity_(capacity) {}
+
+    // Holds `msg`. False (and counted as overflow) if the buffer is full.
+    bool hold(std::uint16_t locate, const Message& msg, MarketPhase phase);
+    // Removes and returns the messages held for `locate`, oldest first.
+    std::vector<Item> release(std::uint16_t locate);
+    // Drops everything still held; returns how many messages that was.
+    std::uint64_t discard_all();
+    void reset();
+
+    std::size_t held() const { return held_; }
+    std::uint64_t overflow() const { return overflow_; }
+    std::size_t capacity() const { return capacity_; }
+
+  private:
+    std::unordered_map<std::uint16_t, std::vector<Item>> by_locate_;
+    std::size_t capacity_;
+    std::size_t held_ = 0;
+    std::uint64_t overflow_ = 0;
+};
+
+// One System Event ('S'), kept in feed order: 'O' start of messages, 'S' start of system hours,
+// 'Q' start of market hours, 'M' end of market hours, 'E' end of system hours, 'C' end of
+// messages.
+struct SystemEventRecord {
+    char code;
+    std::uint64_t timestamp_ns;
 };
 
 // Feed-wide state every replayer tracks: the Stock Directory (symbol <-> locate), the market
@@ -151,8 +210,12 @@ class FeedState {
     // and repeated entries are counted by result, never routed.
     const StockDirectory* observe(const Message& msg);
 
-    // Forgets the directory, phase and counters: a new trading day starts from nothing.
+    // Forgets the directory, phase, events and counters: a new trading day starts from nothing.
     void reset();
+
+    // Every System Event of the day so far, in feed order. They carry stock locate 0 and are
+    // processed whatever stock is being replayed.
+    const std::vector<SystemEventRecord>& system_events() const { return system_events_; }
 
     const SymbolDirectory& directory() const { return directory_; }
     MarketPhase phase() const { return phase_; }
@@ -170,7 +233,11 @@ class FeedState {
     MarketPhase phase_ = MarketPhase::PreMarket;
     std::uint64_t last_ts_ = 0;
     std::array<std::uint64_t, 6> results_{};  // indexed by RegisterResult
+    std::vector<SystemEventRecord> system_events_;
 };
+
+// Default bound for PendingMessages (messages, about 100 bytes each).
+constexpr std::size_t kDefaultPendingCapacity = 1'000'000;
 
 // What replay() drives.
 class ReplaySink {
@@ -193,7 +260,7 @@ class ReplaySink {
 class Replayer final : public ReplaySink {
   public:
     // `ticker` must already be normalised (see normalize_ticker).
-    explicit Replayer(std::string ticker);
+    explicit Replayer(std::string ticker, std::size_t pending_capacity = kDefaultPendingCapacity);
 
     bool on_message(const Message& msg) override;
     bool check_invariants(std::string* error) const override;
@@ -214,12 +281,20 @@ class Replayer final : public ReplaySink {
     std::uint64_t invalid_directory_symbols() const { return feed_.invalid_symbols(); }
     // Messages for other stocks that were skipped.
     std::uint64_t other_stock_messages() const { return other_stock_messages_; }
+    // Before-resolution buffer: messages held for locates with no directory entry yet.
+    const PendingMessages& pending() const { return pending_; }
+    // Held messages that turned out to belong to other stocks (dropped at resolution).
+    std::uint64_t pending_discarded() const { return pending_discarded_; }
+    // Latest trading state of the ticker (see SymbolBook::trading_state).
+    char trading_state() const { return book_.trading_state(); }
 
   private:
     FeedState feed_;
     SymbolBook book_;
     std::optional<std::uint16_t> locate_;
+    PendingMessages pending_;
     std::uint64_t other_stock_messages_ = 0;
+    std::uint64_t pending_discarded_ = 0;
 };
 
 // Replays EVERY stock, each into its own independent book, keyed by stock locate. A book is
@@ -227,7 +302,7 @@ class Replayer final : public ReplaySink {
 // (locate is 16-bit), so there is no per-message hash or symbol lookup.
 class MultiReplayer final : public ReplaySink {
   public:
-    MultiReplayer();
+    explicit MultiReplayer(std::size_t pending_capacity = kDefaultPendingCapacity);
 
     bool on_message(const Message& msg) override;
     bool check_invariants(std::string* error) const override;
@@ -252,8 +327,10 @@ class MultiReplayer final : public ReplaySink {
     const FeedState& feed() const { return feed_; }
     MarketPhase phase() const { return feed_.phase(); }
     std::uint64_t last_timestamp_ns() const { return feed_.last_timestamp_ns(); }
-    // Stock messages whose locate had no Stock Directory entry yet (skipped).
+    // Stock messages whose locate had no Stock Directory entry when they arrived. They are held
+    // (see pending()) and applied if the entry arrives later.
     std::uint64_t unregistered_locate_messages() const { return unregistered_; }
+    const PendingMessages& pending() const { return pending_; }
     // Directory entries rejected because their symbol or locate was already mapped elsewhere.
     std::uint64_t duplicate_locate_entries() const {
         return feed_.directory_results(SymbolDirectory::RegisterResult::SymbolConflict) +
@@ -266,6 +343,7 @@ class MultiReplayer final : public ReplaySink {
     std::vector<std::unique_ptr<SymbolBook>> books_;  // indexed by stock locate, 65536 slots
     std::size_t symbol_count_ = 0;
     std::uint64_t unregistered_ = 0;
+    PendingMessages pending_;
 };
 
 struct ReplayOptions {

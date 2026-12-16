@@ -217,6 +217,21 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
     std::printf("  orders deleted, D                 %12" PRIu64 "\n", s.deleted_orders);
     std::printf("  orders replaced, U                %12" PRIu64 "\n", s.replaced_orders);
 
+    std::printf("\nMarket state\n");
+    std::printf("  system events         ");
+    for (const auto& e : replayer.feed().system_events()) {
+        std::printf(" %c@%s", e.code, clock_time(e.timestamp_ns).substr(0, 8).c_str());
+    }
+    std::printf("\n  trading actions (H) %" PRIu64 ": halts %" PRIu64 ", pauses %" PRIu64
+                ", quotation-only %" PRIu64 ", resumes %" PRIu64 ", final state %c\n",
+                s.trading_actions, s.halts, s.pauses, s.quotation_only, s.resumes,
+                replayer.trading_state() != 0 ? replayer.trading_state() : '-');
+    std::printf("  executions while halted/paused %" PRIu64 "\n", s.executions_while_halted);
+    std::printf("  held before the directory entry: applied %" PRIu64
+                ", other stocks dropped %" PRIu64 ", still held %zu, overflow %" PRIu64 "\n",
+                s.applied_from_pending, replayer.pending_discarded(), replayer.pending().held(),
+                replayer.pending().overflow());
+
     std::printf("\nProblems (each should be 0)\n");
     std::printf("  unknown ref %" PRIu64 ", over-reduction %" PRIu64 ", zero-share reduce %" PRIu64
                 ", duplicate add %" PRIu64 ", invalid add %" PRIu64 ", replace ref reused %" PRIu64
@@ -249,7 +264,8 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
     }
 
     const bool clean = rep.decode_errors == 0 && s.problems() == 0 && rep.invariant_failures == 0 &&
-                       rep.source_error.empty() && s.crossed[kRegular] == 0;
+                       rep.source_error.empty() && s.crossed[kRegular] == 0 &&
+                       replayer.pending().overflow() == 0;
     return clean ? 0 : 2;
 }
 
@@ -268,6 +284,8 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
     print_report_header(path, rep, secs);
     std::printf("  symbols (books)        %15zu\n", multi.symbol_count());
     std::printf("  stock messages applied %15" PRIu64 "\n", rep.applied_messages);
+    std::printf("  held for a locate with no entry yet: %zu still held, %" PRIu64 " overflow\n",
+                multi.pending().held(), multi.pending().overflow());
     std::printf("  messages for a locate with no directory entry %" PRIu64
                 ", duplicate locate entries %" PRIu64 ", invalid symbols %" PRIu64 "\n",
                 multi.unregistered_locate_messages(), multi.duplicate_locate_entries(),
@@ -364,7 +382,7 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
 
     const bool clean = rep.decode_errors == 0 && books_with_problems == 0 &&
                        rep.invariant_failures == 0 && rep.source_error.empty() &&
-                       books_crossed_regular == 0;
+                       books_crossed_regular == 0 && multi.pending().overflow() == 0;
     return clean ? 0 : 2;
 }
 

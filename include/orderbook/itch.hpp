@@ -117,10 +117,10 @@ const char* symbol_status_name(SymbolStatus s);
 
 // Common prefix of every ITCH 5.0 message (offsets 0..10).
 struct Header {
-    char type = 0;                     // offset 0
-    std::uint16_t stock_locate = 0;    // offset 1
-    std::uint16_t tracking_number = 0; // offset 3
-    std::uint64_t timestamp_ns = 0;    // offset 5, 6 bytes, nanoseconds since midnight
+    char type = 0;                      // offset 0
+    std::uint16_t stock_locate = 0;     // offset 1
+    std::uint16_t tracking_number = 0;  // offset 3
+    std::uint64_t timestamp_ns = 0;     // offset 5, 6 bytes, nanoseconds since midnight
 };
 
 struct SystemEvent {  // 'S', 12 bytes
@@ -152,9 +152,9 @@ struct AddOrder {  // 'A' (36 bytes) or 'F' (40 bytes, adds MPID attribution)
     Side side = Side::Buy;  // 'B' -> Buy, 'S' -> Sell; anything else is malformed
     std::uint32_t shares = 0;
     Symbol stock{};
-    std::uint32_t price = 0;  // Price(4)
-    bool has_attribution = false;           // true for 'F'
-    std::array<char, 4> attribution{};      // MPID, only meaningful for 'F'
+    std::uint32_t price = 0;            // Price(4)
+    bool has_attribution = false;       // true for 'F'
+    std::array<char, 4> attribution{};  // MPID, only meaningful for 'F'
 };
 
 struct OrderExecuted {  // 'E', 31 bytes. Executes at the order's resting (display) price.
@@ -196,6 +196,16 @@ struct OrderReplace {
     std::uint32_t price = 0;   // new display price, Price(4)
 };
 
+// 'H', 25 bytes. Trading state of one stock: halted, paused, quotation only, or trading.
+// Sent for every stock at the start of the day and again whenever the state changes.
+struct StockTradingAction {
+    Header header;
+    Symbol stock{};
+    char trading_state = 0;  // 'H' halted, 'P' paused, 'Q' quotation only, 'T' trading
+    char reserved = 0;
+    std::array<char, 4> reason{};  // e.g. "T1  " news pending; spaces when trading
+};
+
 // A message type the spec defines but this stage does not decode field by field (trades, crosses,
 // NOII, halts, ...). Its length is still checked against the spec; only the header is decoded.
 struct OtherMessage {
@@ -204,7 +214,7 @@ struct OtherMessage {
 
 using Message = std::variant<std::monostate, SystemEvent, StockDirectory, AddOrder, OrderExecuted,
                              OrderExecutedWithPrice, OrderCancel, OrderDelete, OrderReplace,
-                             OtherMessage>;
+                             StockTradingAction, OtherMessage>;
 
 // ---------------------------------------------------------------------------------------------
 // Decoding

@@ -9,30 +9,54 @@ namespace {
 // it is listed so a newer file is not reported as unsupported.
 constexpr std::size_t length_of(char type) {
     switch (type) {
-        case 'S': return 12;  // System Event
-        case 'R': return 39;  // Stock Directory
-        case 'H': return 25;  // Stock Trading Action
-        case 'Y': return 20;  // Reg SHO Short Sale Price Test Restricted Indicator
-        case 'L': return 26;  // Market Participant Position
-        case 'V': return 35;  // MWCB Decline Level
-        case 'W': return 12;  // MWCB Status
-        case 'K': return 28;  // IPO Quoting Period Update
-        case 'J': return 35;  // LULD Auction Collar
-        case 'h': return 21;  // Operational Halt
-        case 'A': return 36;  // Add Order, no MPID
-        case 'F': return 40;  // Add Order, MPID attribution
-        case 'E': return 31;  // Order Executed
-        case 'C': return 36;  // Order Executed With Price
-        case 'X': return 23;  // Order Cancel
-        case 'D': return 19;  // Order Delete
-        case 'U': return 35;  // Order Replace
-        case 'P': return 44;  // Trade (non-cross)
-        case 'Q': return 40;  // Cross Trade
-        case 'B': return 19;  // Broken Trade
-        case 'I': return 50;  // NOII
-        case 'N': return 20;  // Retail Price Improvement Indicator
-        case 'O': return 48;  // Direct Listing with Capital Raise Price Discovery
-        default: return 0;
+        case 'S':
+            return 12;  // System Event
+        case 'R':
+            return 39;  // Stock Directory
+        case 'H':
+            return 25;  // Stock Trading Action
+        case 'Y':
+            return 20;  // Reg SHO Short Sale Price Test Restricted Indicator
+        case 'L':
+            return 26;  // Market Participant Position
+        case 'V':
+            return 35;  // MWCB Decline Level
+        case 'W':
+            return 12;  // MWCB Status
+        case 'K':
+            return 28;  // IPO Quoting Period Update
+        case 'J':
+            return 35;  // LULD Auction Collar
+        case 'h':
+            return 21;  // Operational Halt
+        case 'A':
+            return 36;  // Add Order, no MPID
+        case 'F':
+            return 40;  // Add Order, MPID attribution
+        case 'E':
+            return 31;  // Order Executed
+        case 'C':
+            return 36;  // Order Executed With Price
+        case 'X':
+            return 23;  // Order Cancel
+        case 'D':
+            return 19;  // Order Delete
+        case 'U':
+            return 35;  // Order Replace
+        case 'P':
+            return 44;  // Trade (non-cross)
+        case 'Q':
+            return 40;  // Cross Trade
+        case 'B':
+            return 19;  // Broken Trade
+        case 'I':
+            return 50;  // NOII
+        case 'N':
+            return 20;  // Retail Price Improvement Indicator
+        case 'O':
+            return 48;  // Direct Listing with Capital Raise Price Discovery
+        default:
+            return 0;
     }
 }
 
@@ -68,11 +92,16 @@ NormalizedSymbol normalize_symbol(const Symbol& s) {
 
 const char* symbol_status_name(SymbolStatus s) {
     switch (s) {
-        case SymbolStatus::Ok: return "ok";
-        case SymbolStatus::Empty: return "empty (all spaces)";
-        case SymbolStatus::LeadingSpace: return "leading space";
-        case SymbolStatus::EmbeddedSpace: return "embedded space";
-        case SymbolStatus::InvalidCharacter: return "invalid character";
+        case SymbolStatus::Ok:
+            return "ok";
+        case SymbolStatus::Empty:
+            return "empty (all spaces)";
+        case SymbolStatus::LeadingSpace:
+            return "leading space";
+        case SymbolStatus::EmbeddedSpace:
+            return "embedded space";
+        case SymbolStatus::InvalidCharacter:
+            return "invalid character";
     }
     return "?";
 }
@@ -85,30 +114,54 @@ std::optional<std::size_t> message_length(char type) {
 
 const char* message_name(char type) {
     switch (type) {
-        case 'S': return "System Event";
-        case 'R': return "Stock Directory";
-        case 'H': return "Stock Trading Action";
-        case 'Y': return "Reg SHO Restriction";
-        case 'L': return "Market Participant Position";
-        case 'V': return "MWCB Decline Level";
-        case 'W': return "MWCB Status";
-        case 'K': return "IPO Quoting Period Update";
-        case 'J': return "LULD Auction Collar";
-        case 'h': return "Operational Halt";
-        case 'A': return "Add Order (no MPID)";
-        case 'F': return "Add Order (MPID)";
-        case 'E': return "Order Executed";
-        case 'C': return "Order Executed With Price";
-        case 'X': return "Order Cancel (partial)";
-        case 'D': return "Order Delete";
-        case 'U': return "Order Replace";
-        case 'P': return "Trade (non-cross)";
-        case 'Q': return "Cross Trade";
-        case 'B': return "Broken Trade";
-        case 'I': return "NOII";
-        case 'N': return "Retail Interest (RPII)";
-        case 'O': return "Direct Listing Capital Raise";
-        default: return "Unknown";
+        case 'S':
+            return "System Event";
+        case 'R':
+            return "Stock Directory";
+        case 'H':
+            return "Stock Trading Action";
+        case 'Y':
+            return "Reg SHO Restriction";
+        case 'L':
+            return "Market Participant Position";
+        case 'V':
+            return "MWCB Decline Level";
+        case 'W':
+            return "MWCB Status";
+        case 'K':
+            return "IPO Quoting Period Update";
+        case 'J':
+            return "LULD Auction Collar";
+        case 'h':
+            return "Operational Halt";
+        case 'A':
+            return "Add Order (no MPID)";
+        case 'F':
+            return "Add Order (MPID)";
+        case 'E':
+            return "Order Executed";
+        case 'C':
+            return "Order Executed With Price";
+        case 'X':
+            return "Order Cancel (partial)";
+        case 'D':
+            return "Order Delete";
+        case 'U':
+            return "Order Replace";
+        case 'P':
+            return "Trade (non-cross)";
+        case 'Q':
+            return "Cross Trade";
+        case 'B':
+            return "Broken Trade";
+        case 'I':
+            return "NOII";
+        case 'N':
+            return "Retail Interest (RPII)";
+        case 'O':
+            return "Direct Listing Capital Raise";
+        default:
+            return "Unknown";
     }
 }
 
@@ -154,6 +207,20 @@ DecodeResult decode(Bytes payload, Message& out) {
             d.etp_leverage_factor = r.u32(34);
             d.inverse_indicator = r.alpha1(38);
             m = d;
+            break;
+        }
+        case 'H': {
+            StockTradingAction t;
+            t.header = h;
+            t.stock = r.alpha<8>(11);
+            t.trading_state = r.alpha1(19);
+            t.reserved = r.alpha1(20);
+            t.reason = r.alpha<4>(21);
+            if (t.trading_state != 'H' && t.trading_state != 'P' && t.trading_state != 'Q' &&
+                t.trading_state != 'T') {
+                return {DecodeStatus::Malformed, "Trading State is not 'H', 'P', 'Q' or 'T'"};
+            }
+            m = t;
             break;
         }
         case 'A':

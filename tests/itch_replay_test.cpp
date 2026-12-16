@@ -48,13 +48,18 @@ TEST(Replay, StockDirectoryRegistersSymbolsAndSelectsTheTicker) {
     EXPECT_EQ(r.directory().locate("MSFT"), kMsft);
 }
 
-TEST(Replay, MessagesBeforeTheDirectoryOrForOtherStocksAreIgnored) {
+TEST(Replay, MessagesBeforeTheDirectoryAreHeldAndOtherStocksIgnored) {
     Replayer r("AAPL");
-    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});  // locate not known yet
-    feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(kMsft, "MSFT")});
-    feed(r, {add_order(kMsft, 2, 'B', 100, "MSFT", 1'000'000)});
+    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});  // locate not known yet: held
+    EXPECT_EQ(r.pending().held(), 1u);
     EXPECT_EQ(r.book().order_count(), 0u);
-    EXPECT_EQ(r.stats().added_orders, 0u);
+    feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(kMsft, "MSFT")});
+    EXPECT_EQ(r.pending().held(), 0u);
+    EXPECT_TRUE(r.book().contains(1));  // applied when AAPL resolved, not lost
+    EXPECT_EQ(r.stats().applied_from_pending, 1u);
+    feed(r, {add_order(kMsft, 2, 'B', 100, "MSFT", 1'000'000)});
+    EXPECT_EQ(r.book().order_count(), 1u);
+    EXPECT_EQ(r.stats().added_orders, 1u);
 }
 
 TEST(Replay, AddAndAddWithMpidInsertPassivelyWithIntegerPrices) {
@@ -392,7 +397,7 @@ TEST(MultiReplay, EachStockGetsItsOwnBook) {
     EXPECT_EQ(visited, 2u);
 }
 
-TEST(MultiReplay, MessagesForAnUnregisteredLocateAreCountedAndSkipped) {
+TEST(MultiReplay, MessagesForAnUnregisteredLocateAreHeldUntilTheirEntryArrives) {
     MultiReplayer m;
     const auto data = frames({
         add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),  // before AAPL's directory entry
@@ -405,12 +410,14 @@ TEST(MultiReplay, MessagesForAnUnregisteredLocateAreCountedAndSkipped) {
     ReplayOptions opt;
     opt.check_every = 1;
     const ReplayReport rep = replay(src, m, opt);
-    EXPECT_EQ(rep.applied_messages, 1u);
+    EXPECT_EQ(rep.applied_messages, 1u);  // directly; the early add is applied from pending
     EXPECT_EQ(rep.invariant_failures, 0u);
     EXPECT_EQ(m.unregistered_locate_messages(), 2u);
     EXPECT_EQ(m.duplicate_locate_entries(), 1u);
     EXPECT_EQ(m.find(kAapl)->symbol(), "AAPL");
-    EXPECT_EQ(m.find(kAapl)->book().order_count(), 1u);
+    EXPECT_EQ(m.find(kAapl)->book().order_count(), 2u);  // order 1 was held, then applied
+    EXPECT_EQ(m.find(kAapl)->stats().applied_from_pending, 1u);
+    EXPECT_EQ(m.pending().held(), 1u);  // locate 777 never got an entry: still held, reported
 }
 
 TEST(Ticker, StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded) {
@@ -532,11 +539,12 @@ TEST(Symbol, ReplayersSkipDirectoryEntriesWithInvalidSymbols) {
 
 TEST(Resolve, TickerListedAfterTheOpenIsStillResolved) {
     // A new issue gets its Stock Directory entry during the day. Without stop_if the replay
-    // keeps looking, resolves it when the entry arrives and applies everything after it.
+    // keeps looking, resolves it when the entry arrives, applies what was held for its locate,
+    // then everything after it.
     const auto data = frames({
         stock_directory(kAapl, "AAPL", 1),
         system_event('Q', 2),
-        add_order(900, 1, 'B', 100, "NEWCO", 1'000'000, 3),  // before NEWCO's entry: skipped
+        add_order(900, 1, 'B', 100, "NEWCO", 1'000'000, 3),  // before NEWCO's entry: held
         stock_directory(900, "NEWCO", 4),
         add_order(900, 2, 'B', 100, "NEWCO", 1'000'000, 5),
     });
@@ -545,9 +553,10 @@ TEST(Resolve, TickerListedAfterTheOpenIsStillResolved) {
     const ReplayReport rep = replay(src, r, ReplayOptions{});
     EXPECT_FALSE(rep.stopped_early);
     ASSERT_EQ(r.locate(), 900u);
-    EXPECT_FALSE(r.book().contains(1));
+    EXPECT_TRUE(r.book().contains(1));
     EXPECT_TRUE(r.book().contains(2));
-    EXPECT_EQ(r.other_stock_messages(), 1u);
+    EXPECT_EQ(r.stats().applied_from_pending, 1u);
+    EXPECT_EQ(r.other_stock_messages(), 0u);
 }
 
 TEST(Resolve, MissingTickerIsOnlyKnownAtTheEndOfTheFeed) {
@@ -581,4 +590,109 @@ TEST(Resolve, FeedThatEndsEarlyIsDistinguishableFromAMissingTicker) {
     const ReplayReport rep = replay(src, r, ReplayOptions{});
     EXPECT_EQ(rep.final_status, FrameStatus::TruncatedLength);
     EXPECT_FALSE(r.locate().has_value());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 4.5: filtering market events
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+Msg trading_action(std::uint16_t locate, std::string_view symbol, char state,
+                   std::string_view reason, std::uint64_t ts) {
+    return Msg().header('H', locate, ts).alpha(symbol, 8).ch(state).ch(' ').alpha(reason, 4);
+}
+}  // namespace
+
+TEST(Filter, TradingActionDecodesAndRejectsUnknownStates) {
+    const Msg m = trading_action(kAapl, "AAPL", 'H', "T1", 9);
+    ASSERT_EQ(m.bytes.size(), 25u);
+    Message d;
+    ASSERT_EQ(decode(Bytes(m.bytes.data(), m.bytes.size()), d).status, DecodeStatus::Ok);
+    const auto& t = std::get<StockTradingAction>(d);
+    EXPECT_EQ(t.header.stock_locate, kAapl);
+    EXPECT_EQ(trim_symbol(t.stock), "AAPL");
+    EXPECT_EQ(t.trading_state, 'H');
+    EXPECT_EQ(std::string(t.reason.begin(), t.reason.end()), "T1  ");
+
+    const Msg bad = trading_action(kAapl, "AAPL", 'Z', "", 9);
+    EXPECT_EQ(decode(Bytes(bad.bytes.data(), bad.bytes.size()), d).status, DecodeStatus::Malformed);
+}
+
+TEST(Filter, TradingStateFollowsTheSelectedStockOnly) {
+    Replayer r = aapl();
+    feed(r, {trading_action(kAapl, "AAPL", 'T', "", 1),    // start of day: not a resume
+             trading_action(kMsft, "MSFT", 'H', "T1", 2),  // other stock's halt: ignored
+             trading_action(kAapl, "AAPL", 'H', "T1", 3),
+             add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 4),  // orders may arrive in a halt
+             trading_action(kAapl, "AAPL", 'Q', "", 5), trading_action(kAapl, "AAPL", 'T', "", 6)});
+    const ReplayStats& s = r.stats();
+    EXPECT_EQ(s.trading_actions, 4u);
+    EXPECT_EQ(s.halts, 1u);
+    EXPECT_EQ(s.quotation_only, 1u);
+    EXPECT_EQ(s.resumes, 1u);
+    EXPECT_EQ(r.trading_state(), 'T');
+    EXPECT_EQ(r.other_stock_messages(), 1u);
+    EXPECT_TRUE(r.book().contains(1));
+}
+
+TEST(Filter, ExecutionDuringAHaltIsFlagged) {
+    Replayer r = aapl();
+    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),
+             trading_action(kAapl, "AAPL", 'H', "T1", 2), executed(kAapl, 1, 10, 3)});
+    EXPECT_EQ(r.stats().executions_while_halted, 1u);
+    EXPECT_EQ(r.book().find(1)->quantity, 90u);  // still applied: ITCH says it happened
+}
+
+TEST(Filter, SystemEventsAreKeptWhateverStockIsSelected) {
+    const auto data = frames({system_event('O', 1), system_event('S', 2),
+                              stock_directory(kMsft, "MSFT", 3), system_event('Q', 4),
+                              system_event('M', 5), system_event('E', 6), system_event('C', 7)});
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("AAPL");  // not even in this feed
+    replay(src, r, ReplayOptions{});
+    const auto& ev = r.feed().system_events();
+    ASSERT_EQ(ev.size(), 6u);
+    EXPECT_EQ(ev[0].code, 'O');
+    EXPECT_EQ(ev[2].code, 'Q');
+    EXPECT_EQ(ev[2].timestamp_ns, 4u);
+    EXPECT_EQ(ev[5].code, 'C');
+    EXPECT_EQ(r.phase(), MarketPhase::PostMarket);
+    EXPECT_EQ(r.other_stock_messages(), 0u);  // locate 0 is never "another stock"
+}
+
+TEST(Filter, HeldMessagesKeepTheirOrderAndPhase) {
+    // Add, partial execute, replace: all before AAPL's entry. Applied in order they rebuild the
+    // same book as if the entry had come first; out of order they would be unknown refs.
+    Replayer r("AAPL");
+    feed(r, {system_event('Q', 1), add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000, 2),
+             executed(kAapl, 1, 30, 3), replace(kAapl, 1, 2, 50, 1'000'100, 4),
+             add_order(kAapl, 3, 'B', 10, "AAPL", 1'000'200, 5)});  // crosses ask 1,000,100
+    EXPECT_EQ(r.pending().held(), 4u);
+    feed(r, {stock_directory(kAapl, "AAPL", 6)});
+    EXPECT_EQ(r.stats().problems(), 0u);
+    EXPECT_EQ(r.stats().applied_from_pending, 4u);
+    EXPECT_EQ(r.book().find(2)->quantity, 50u);
+    EXPECT_EQ(r.stats().executed_shares_e, 30u);
+    // The cross is labelled with the phase the message arrived in (regular hours).
+    EXPECT_EQ(r.stats().crossed[static_cast<int>(MarketPhase::RegularHours)], 1u);
+}
+
+TEST(Filter, HeldMessagesForOtherStocksAreDiscardedWhenTheyResolve) {
+    Replayer r("AAPL");
+    feed(r, {add_order(kMsft, 1, 'B', 100, "MSFT", 1'000'000), add_order(500, 2, 'B', 1, "X", 1),
+             stock_directory(kMsft, "MSFT")});  // MSFT resolves: its held add is not ours
+    EXPECT_EQ(r.pending_discarded(), 1u);
+    EXPECT_EQ(r.pending().held(), 1u);
+    feed(r, {stock_directory(kAapl, "AAPL")});  // AAPL resolves: everything else is dropped
+    EXPECT_EQ(r.pending_discarded(), 2u);
+    EXPECT_EQ(r.pending().held(), 0u);
+    EXPECT_EQ(r.book().order_count(), 0u);
+}
+
+TEST(Filter, PendingCapacityOverflowIsCounted) {
+    Replayer r("AAPL", /*pending_capacity=*/2);
+    feed(r, {add_order(kAapl, 1, 'B', 1, "AAPL", 100), add_order(kAapl, 2, 'B', 1, "AAPL", 100),
+             add_order(kAapl, 3, 'B', 1, "AAPL", 100)});
+    EXPECT_EQ(r.pending().held(), 2u);
+    EXPECT_EQ(r.pending().overflow(), 1u);
 }
