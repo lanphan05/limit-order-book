@@ -74,18 +74,15 @@ std::string snapshot_csv_header(std::size_t levels) {
 
 std::string snapshot_csv_row(const BookSnapshot& s, std::size_t levels) {
     auto price = [](const std::optional<Price>& p) { return p ? format_price(*p) : std::string(); };
-    std::string row = s.trading_date + "," + format_time_of_day(s.time_ns) + "," +
-                      std::to_string(s.time_ns) + "," + (s.timed ? "time" : "every") + "," +
-                      s.symbol + "," + std::to_string(s.stock_locate) + "," +
-                      (s.last_update_ns != 0 ? format_time_of_day(s.last_update_ns) : "") + "," +
-                      std::to_string(s.last_update_ns) + "," + price(s.best_bid) + "," +
-                      price(s.best_ask) + "," + price(s.spread()) + "," +
-                      std::to_string(s.orders) + "," + std::to_string(s.bid_total.orders) + "," +
-                      std::to_string(s.ask_total.orders) + "," +
-                      std::to_string(s.bid_total.levels) + "," +
-                      std::to_string(s.ask_total.levels) + "," +
-                      std::to_string(s.bid_total.quantity) + "," +
-                      std::to_string(s.ask_total.quantity);
+    std::string row =
+        s.trading_date + "," + format_time_of_day(s.time_ns) + "," + std::to_string(s.time_ns) +
+        "," + (s.timed ? "time" : "every") + "," + s.symbol + "," + std::to_string(s.stock_locate) +
+        "," + (s.last_update_ns != 0 ? format_time_of_day(s.last_update_ns) : "") + "," +
+        std::to_string(s.last_update_ns) + "," + price(s.best_bid) + "," + price(s.best_ask) + "," +
+        price(s.spread()) + "," + std::to_string(s.orders) + "," +
+        std::to_string(s.bid_total.orders) + "," + std::to_string(s.ask_total.orders) + "," +
+        std::to_string(s.bid_total.levels) + "," + std::to_string(s.ask_total.levels) + "," +
+        std::to_string(s.bid_total.quantity) + "," + std::to_string(s.ask_total.quantity);
     for (const auto* side : {&s.bids, &s.asks}) {
         for (std::size_t i = 0; i < levels; ++i) {
             if (i < side->size()) {

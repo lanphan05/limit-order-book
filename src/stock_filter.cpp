@@ -85,6 +85,7 @@ bool SingleStockFilter::on_message(const Message& msg) {
     // 1. Market-wide messages (System Event, Stock Directory) are always processed, whatever
     //    stock is selected: they carry locate 0 or define locates.
     if (const StockDirectory* r = feed_.observe(msg)) {
+        ++market_wide_;
         if (locate_) return false;  // already resolved: a new entry is another stock
         const std::uint16_t locate = r->header.stock_locate;
         if (normalize_symbol(r->stock).symbol == book_.symbol()) {
@@ -103,9 +104,12 @@ bool SingleStockFilter::on_message(const Message& msg) {
         }
         return false;
     }
-    if (std::holds_alternative<StockDirectory>(msg)) return false;  // rejected R entry
     const Header* h = message_header(msg);
-    if (h == nullptr || h->stock_locate == 0) return false;  // market-wide (e.g. 'S', 'W')
+    if (h == nullptr) return false;
+    if (std::holds_alternative<StockDirectory>(msg) || h->stock_locate == 0) {
+        ++market_wide_;  // a rejected R entry, or locate 0 (e.g. 'S', 'W')
+        return false;
+    }
 
     // 2-3. Stock-specific: compare the message's locate with the cached one.
     if (locate_) {
@@ -138,6 +142,7 @@ void SingleStockFilter::reset() {
     pending_.reset();
     other_stock_messages_ = 0;
     pending_discarded_ = 0;
+    market_wide_ = 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -148,12 +153,19 @@ AllStocksFilter::AllStocksFilter(std::size_t pending_capacity)
 
 void AllStocksFilter::apply(ReplayEngine& book, const Message& msg, MarketPhase phase) {
     const std::uint64_t before = book.stats().problems();
+    const std::size_t orders_before = book.book().order_count();
     book.apply(msg, phase, &execution_listener, &problem_listener);
     problems_ += book.stats().problems() - before;
+    live_orders_ = live_orders_ - orders_before + book.book().order_count();
+    if (live_orders_ > peak_live_orders_) {
+        peak_live_orders_ = live_orders_;
+        peak_live_orders_ns_ = book.last_update_ns();
+    }
 }
 
 bool AllStocksFilter::on_message(const Message& msg) {
     if (const StockDirectory* r = feed_.observe(msg)) {
+        ++market_wide_;
         // Added: the directory guarantees a valid, non-zero locate used by no other symbol, so
         // the slot is empty and two stocks can never share a book.
         const std::uint16_t locate = r->header.stock_locate;
@@ -167,9 +179,12 @@ bool AllStocksFilter::on_message(const Message& msg) {
         }
         return false;
     }
-    if (std::holds_alternative<StockDirectory>(msg)) return false;  // rejected R, see FeedState
     const Header* h = message_header(msg);
-    if (h == nullptr || h->stock_locate == 0) return false;
+    if (h == nullptr) return false;
+    if (std::holds_alternative<StockDirectory>(msg) || h->stock_locate == 0) {
+        ++market_wide_;  // a rejected R entry (see FeedState), or locate 0
+        return false;
+    }
     ReplayEngine* book = books_[h->stock_locate].get();
     if (book == nullptr) {
         ++unregistered_;
@@ -186,6 +201,10 @@ void AllStocksFilter::reset() {
     symbol_count_ = 0;
     unregistered_ = 0;
     problems_ = 0;
+    market_wide_ = 0;
+    live_orders_ = 0;
+    peak_live_orders_ = 0;
+    peak_live_orders_ns_ = 0;
     pending_.reset();
 }
 

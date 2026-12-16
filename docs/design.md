@@ -572,3 +572,28 @@ Write one entry per decision or optimization. Interviewers love this.
   | 09:30 | 289.53 | 289.74 | 0.21 | 835 | 20,266 | 63,201 |
   | 12:00 | 290.45 | 290.49 | 0.04 | 21,657 | 1,487,047 | 528,273 |
   | 16:00 | 291.63 | 291.73 | 0.10 | 27,106 | 2,177,901 | 1,126,043 |
+
+### 2026-12-16: Step 8: replay statistics
+- **Three message levels, kept apart and checked:** decoded messages (every frame that decoded)
+  = market-wide (Stock Directory and every locate-0 message: System Event, ...) + other stocks
+  (skipped) + held for a stock never resolved + the selected stock's messages. The summary
+  prints `check: parts add up to decoded messages: yes`, computed from independent counters,
+  so a routing bug shows up as `NO`. The stock's messages split into **order book
+  modifications** (A/F/E/C/X/D/U that changed the book, counted by the engine when the
+  `OrderBook` call succeeds) and messages with no book change (H, trades, NOII, rejected).
+- **Operations:** received -> applied for adds, executions, cancellations, deletions and
+  replacements (`ReplayStats::executions`, `partial_cancels` are new; adds, deletes and
+  replaces existed).
+- **Live orders:** peak (with the timestamp of the message that first reached it) and final.
+  The engine updates the peak only after a modification, an O(1) compare. `AllStocksFilter`
+  keeps a running total over all books from each apply's order-count delta, so its peak is the
+  true market-wide peak, not a sum of per-stock peaks reached at different times.
+- **Performance:** `std::chrono::steady_clock` around `replay()` (gunzip, framing, decoding,
+  filtering and book updates; opening the file and printing are outside). Rates are this run's
+  counts divided by this run's duration; nothing is estimated.
+- **Real file** (device VM, one core):
+  - `--ticker AAPL`: 268,744,780 decoded = 8,916 market-wide + 267,216,000 other stocks +
+    1,519,864 AAPL; 1,512,179 modifications; peak 27,110 live orders at 15:59:58.236, 0 at the
+    end; 0 unknown refs, 0 invariant violations; 70.7 s, 3.80 M decoded messages/s.
+  - `--all-symbols --limit 30000000` (to 09:50): 28,553,040 modifications; peak 1,703,856
+    live orders at 09:40:27; 20.6 s, 1.45 M decoded messages/s (1.38 M book modifications/s).

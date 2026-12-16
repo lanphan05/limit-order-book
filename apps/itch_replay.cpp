@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -138,7 +139,9 @@ std::string with_commas(std::uint64_t n) {
 }
 
 void print_snapshot(const BookSnapshot& s) {
-    auto price = [](const std::optional<ob::Price>& p) { return p ? dollars(*p) : std::string("-"); };
+    auto price = [](const std::optional<ob::Price>& p) {
+        return p ? dollars(*p) : std::string("-");
+    };
     std::printf("\n  %s %s ET  %s (locate %u)\n",
                 s.trading_date.empty() ? "(date unknown)" : s.trading_date.c_str(),
                 clock_time(s.time_ns).c_str(), s.symbol.c_str(), s.stock_locate);
@@ -238,11 +241,40 @@ std::uint64_t total_messages(const ReplayStats& s) {
     return n;
 }
 
-void print_report_header(const std::string& path, const ReplayReport& rep, double secs) {
-    std::printf("  frames read            %15" PRIu64 "  (%.2f s)\n", rep.frames, secs);
-    std::printf("  decode errors          %15" PRIu64 "  (malformed frames, skipped)\n",
-                rep.decode_errors);
-    std::printf("  replay problems        %15" PRIu64 "\n", rep.replay_problems);
+std::uint64_t sum_types(const ReplayStats& s, std::initializer_list<char> types) {
+    std::uint64_t n = 0;
+    for (const char c : types) n += s.messages[static_cast<unsigned char>(c)];
+    return n;
+}
+
+void count_line(const char* label, std::uint64_t n, const char* note = "") {
+    std::printf("  %-34s %15s  %s\n", label, with_commas(n).c_str(), note);
+}
+
+double per_second(std::uint64_t n, double secs) {
+    return secs > 0 ? static_cast<double>(n) / secs : 0.0;
+}
+
+// Wall time of replay() on std::chrono::steady_clock, and rates derived from it. Nothing here
+// is estimated: every number is this run's count divided by this run's time.
+void print_performance(double secs, const ReplayReport& rep, const char* stock_label,
+                       std::uint64_t stock_messages, std::uint64_t modifications) {
+    const std::uint64_t decoded = rep.frames - rep.decode_errors;
+    std::printf(
+        "\nPerformance (measured with std::chrono::steady_clock around the whole replay:\n"
+        "gunzip, framing, decoding, filtering and book updates; each rate is a count from\n"
+        "this run divided by this run's duration)\n");
+    std::printf("  %-34s %15.3f s\n", "replay duration", secs);
+    std::printf("  %-34s %15s /s\n", "decoded messages processed",
+                with_commas(static_cast<std::uint64_t>(per_second(decoded, secs))).c_str());
+    std::printf("  %-34s %15s /s\n", stock_label,
+                with_commas(static_cast<std::uint64_t>(per_second(stock_messages, secs))).c_str());
+    std::printf("  %-34s %15s /s\n", "order book modifications",
+                with_commas(static_cast<std::uint64_t>(per_second(modifications, secs))).c_str());
+}
+
+// Notes on how the replay ended, if not at a clean end of file.
+void print_stream_notes(const std::string& path, const ReplayReport& rep) {
     if (rep.stopped_at_limit) std::printf("  stopped at --limit\n");
     if (!rep.source_error.empty()) {
         std::printf("  SOURCE ERROR: %s\n", rep.source_error.c_str());
@@ -370,36 +402,74 @@ int run_single(const Cli& cli, ByteSource& source) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("ITCH 5.0 replay: %s, ticker %s\n", path.c_str(), ticker.c_str());
-    print_report_header(path, rep, secs);
+    print_stream_notes(path, rep);
     if (!replayer.locate()) return report_unresolved(ticker, replayer, rep);
 
     const ReplayStats& s = replayer.stats();
     const ob::OrderBook& book = replayer.book();
-    std::printf("  stock locate           %15u  (from the Stock Directory)\n", *replayer.locate());
-    std::printf("  invalid directory symbols %12" PRIu64 "\n",
-                replayer.invalid_directory_symbols());
-    std::printf("  ticker messages        %15" PRIu64 "\n", rep.applied_messages);
-    std::printf("  other stocks' messages %15" PRIu64 "  (skipped)\n",
-                replayer.other_stock_messages());
-    for (const char c : {'A', 'F', 'E', 'C', 'X', 'D', 'U'}) {
-        std::printf("    %c %-28s %12" PRIu64 "\n", c, message_name(c),
-                    s.messages[static_cast<unsigned char>(c)]);
-    }
+    const std::uint64_t decoded = rep.frames - rep.decode_errors;
+    const std::uint64_t ticker_messages = total_messages(s);
 
-    std::printf("\nApplied to the book\n");
-    std::printf("  orders added (A/F)                %12" PRIu64 "  (%" PRIu64 " shares)\n",
-                s.added_orders, s.added_shares);
-    std::printf("  shares executed, E                %12" PRIu64 "\n", s.executed_shares_e);
-    std::printf("  shares executed, C printable      %12" PRIu64 "\n",
-                s.executed_shares_c_printable);
-    std::printf("  shares executed, C non-printable  %12" PRIu64 "\n",
-                s.executed_shares_c_non_printable);
-    std::printf("  C at a price != resting price     %12" PRIu64 "\n", s.c_price_differs);
-    std::printf("  shares cancelled, X               %12" PRIu64 "\n", s.cancelled_shares);
-    std::printf("  orders emptied by E/C/X           %12" PRIu64 "\n",
-                s.orders_removed_by_execution_or_cancel);
-    std::printf("  orders deleted, D                 %12" PRIu64 "\n", s.deleted_orders);
-    std::printf("  orders replaced, U                %12" PRIu64 "\n", s.replaced_orders);
+    std::printf("\nReplay statistics\n");
+    std::printf("  %-34s %15s\n", "selected ticker", ticker.c_str());
+    std::printf("  %-34s %15s\n", "trading date",
+                cli.trading_date.empty() ? "unknown" : cli.trading_date.c_str());
+    std::printf("  %-34s %15u  (from the feed's Stock Directory)\n", "resolved stock locate",
+                *replayer.locate());
+
+    std::printf("\nMessages (each indented line is a part of the line above it)\n");
+    count_line("frames read", rep.frames);
+    count_line("  decode errors", rep.decode_errors, "(malformed frames, skipped)");
+    count_line("  decoded messages", decoded);
+    count_line("    market-wide", replayer.market_wide_messages(),
+               "(Stock Directory, and locate 0: System Event, ...)");
+    count_line("    other stocks, skipped",
+               replayer.other_stock_messages() + replayer.pending_discarded(),
+               "(unrelated stock messages)");
+    count_line("    held, stock never resolved", replayer.pending().held());
+    const std::string ticker_label = "    " + ticker + " messages";
+    count_line(ticker_label.c_str(), ticker_messages, "(stock-specific: routed to the book)");
+    count_line("      order book modifications", s.book_modifications,
+               "(A/F/E/C/X/D/U that changed the book)");
+    count_line("      no book change", ticker_messages - s.book_modifications,
+               "(H, trades, NOII, ..., and rejected messages)");
+    const std::uint64_t parts = replayer.market_wide_messages() + replayer.other_stock_messages() +
+                                replayer.pending_discarded() + replayer.pending().held() +
+                                ticker_messages;
+    std::printf("  check: parts add up to decoded messages: %s\n",
+                parts == decoded ? "yes" : "NO (counting bug)");
+
+    std::printf("\nOrder book operations (%s messages received -> applied to the book)\n",
+                ticker.c_str());
+    auto op = [](const char* label, std::uint64_t received, std::uint64_t applied) {
+        std::printf("  %-22s %15s -> %-12s\n", label, with_commas(received).c_str(),
+                    with_commas(applied).c_str());
+    };
+    op("adds (A/F)", sum_types(s, {'A', 'F'}), s.added_orders);
+    op("executions (E/C)", sum_types(s, {'E', 'C'}), s.executions);
+    op("cancellations (X)", sum_types(s, {'X'}), s.partial_cancels);
+    op("deletions (D)", sum_types(s, {'D'}), s.deleted_orders);
+    op("replacements (U)", sum_types(s, {'U'}), s.replaced_orders);
+    std::printf(
+        "  shares: added %s, executed %s (E %s, C printable %s, C non-printable %s), "
+        "cancelled %s\n",
+        with_commas(s.added_shares).c_str(),
+        with_commas(s.executed_shares_e + s.executed_shares_c_printable +
+                    s.executed_shares_c_non_printable)
+            .c_str(),
+        with_commas(s.executed_shares_e).c_str(),
+        with_commas(s.executed_shares_c_printable).c_str(),
+        with_commas(s.executed_shares_c_non_printable).c_str(),
+        with_commas(s.cancelled_shares).c_str());
+    std::printf("  orders emptied by E/C/X %s; C at a price != resting price %s\n",
+                with_commas(s.orders_removed_by_execution_or_cancel).c_str(),
+                with_commas(s.c_price_differs).c_str());
+
+    std::printf("\nLive orders\n");
+    std::printf("  %-34s %15s  at %s\n", "peak", with_commas(s.peak_orders).c_str(),
+                s.peak_orders != 0 ? clock_time(s.peak_orders_ns).c_str() : "-");
+    std::printf("  %-34s %15s  at %s\n", "final", with_commas(book.order_count()).c_str(),
+                clock_time(replayer.last_timestamp_ns()).c_str());
 
     std::printf("\nMarket state\n");
     std::printf("  system events         ");
@@ -416,12 +486,14 @@ int run_single(const Cli& cli, ByteSource& source) {
                 s.applied_from_pending, replayer.pending_discarded(), replayer.pending().held(),
                 replayer.pending().overflow());
 
-    std::printf("\nProblems (each should be 0)\n");
-    std::printf("  unknown ref %" PRIu64 ", over-reduction %" PRIu64 ", zero-share reduce %" PRIu64
+    std::printf("\nIntegrity (each should be 0)\n");
+    count_line("unknown order references", s.unknown_ref);
+    count_line("invariant violations", rep.invariant_failures);
+    std::printf("  other problems: over-reduction %" PRIu64 ", zero-share reduce %" PRIu64
                 ", duplicate add %" PRIu64 ", invalid add %" PRIu64 ", replace ref reused %" PRIu64
                 ", symbol mismatch %" PRIu64 "\n",
-                s.unknown_ref, s.over_reduction, s.zero_share_reduction, s.duplicate_add_ref,
-                s.invalid_add, s.replace_ref_reused, s.symbol_mismatch);
+                s.over_reduction, s.zero_share_reduction, s.duplicate_add_ref, s.invalid_add,
+                s.replace_ref_reused, s.symbol_mismatch);
     print_invariants(rep);
 
     std::printf("\nLocked / crossed book (messages after which bid == ask / bid > ask)\n");
@@ -448,6 +520,8 @@ int run_single(const Cli& cli, ByteSource& source) {
     std::printf("\nBook at %s: %zu orders resting\n",
                 clock_time(replayer.last_timestamp_ns()).c_str(), book.order_count());
     print_levels(book.depth(ob::Side::Buy, levels), book.depth(ob::Side::Sell, levels));
+    print_performance(secs, rep, (ticker + " messages").c_str(), ticker_messages,
+                      s.book_modifications);
     log.finish();
 
     if (print_strict_stop(rep)) return 2;
@@ -477,9 +551,10 @@ int run_all(const Cli& cli, ByteSource& source) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("ITCH 5.0 replay: %s, all symbols (one book per stock locate)\n", path.c_str());
-    print_report_header(path, rep, secs);
-    std::printf("  symbols (books)        %15zu\n", multi.symbol_count());
-    std::printf("  stock messages applied %15" PRIu64 "\n", rep.applied_messages);
+    print_stream_notes(path, rep);
+    std::printf("  %-34s %15s\n", "trading date",
+                cli.trading_date.empty() ? "unknown" : cli.trading_date.c_str());
+    std::printf("  %-34s %15zu\n", "symbols (books)", multi.symbol_count());
     std::printf("  held for a locate with no entry yet: %zu still held, %" PRIu64 " overflow\n",
                 multi.pending().held(), multi.pending().overflow());
     std::printf("  messages for a locate with no directory entry %" PRIu64
@@ -499,6 +574,11 @@ int run_all(const Cli& cli, ByteSource& source) {
         const ReplayStats& s = b.stats();
         for (std::size_t t = 0; t < s.messages.size(); ++t) sum.messages[t] += s.messages[t];
         sum.added_orders += s.added_orders;
+        sum.executions += s.executions;
+        sum.partial_cancels += s.partial_cancels;
+        sum.deleted_orders += s.deleted_orders;
+        sum.replaced_orders += s.replaced_orders;
+        sum.book_modifications += s.book_modifications;
         sum.unknown_ref += s.unknown_ref;
         sum.over_reduction += s.over_reduction;
         sum.zero_share_reduction += s.zero_share_reduction;
@@ -517,10 +597,47 @@ int run_all(const Cli& cli, ByteSource& source) {
         rows.push_back({&b, total_messages(s)});
     });
 
-    for (const char c : {'A', 'F', 'E', 'C', 'X', 'D', 'U'}) {
-        std::printf("    %c %-28s %12" PRIu64 "\n", c, message_name(c),
-                    sum.messages[static_cast<unsigned char>(c)]);
-    }
+    const std::uint64_t decoded = rep.frames - rep.decode_errors;
+    const std::uint64_t stock_messages = total_messages(sum);
+    std::printf("\nMessages (each indented line is a part of the line above it)\n");
+    count_line("frames read", rep.frames);
+    count_line("  decode errors", rep.decode_errors, "(malformed frames, skipped)");
+    count_line("  decoded messages", decoded);
+    count_line("    market-wide", multi.market_wide_messages(),
+               "(Stock Directory, and locate 0: System Event, ...)");
+    count_line("    held, stock never resolved", multi.pending().held());
+    count_line("    stock messages", stock_messages, "(routed to their stock's book)");
+    count_line("      order book modifications", sum.book_modifications,
+               "(A/F/E/C/X/D/U that changed a book)");
+    count_line("      no book change", stock_messages - sum.book_modifications,
+               "(H, trades, NOII, ..., and rejected messages)");
+    std::printf("  check: parts add up to decoded messages: %s\n",
+                multi.market_wide_messages() + multi.pending().held() + stock_messages == decoded
+                    ? "yes"
+                    : "NO (counting bug)");
+
+    std::printf("\nOrder book operations, all books (messages received -> applied)\n");
+    auto op = [](const char* label, std::uint64_t received, std::uint64_t applied) {
+        std::printf("  %-22s %15s -> %-12s\n", label, with_commas(received).c_str(),
+                    with_commas(applied).c_str());
+    };
+    op("adds (A/F)", sum_types(sum, {'A', 'F'}), sum.added_orders);
+    op("executions (E/C)", sum_types(sum, {'E', 'C'}), sum.executions);
+    op("cancellations (X)", sum_types(sum, {'X'}), sum.partial_cancels);
+    op("deletions (D)", sum_types(sum, {'D'}), sum.deleted_orders);
+    op("replacements (U)", sum_types(sum, {'U'}), sum.replaced_orders);
+
+    std::printf("\nLive orders, all books\n");
+    std::printf(
+        "  %-34s %15s  at %s\n", "peak", with_commas(multi.peak_live_orders()).c_str(),
+        multi.peak_live_orders() != 0 ? clock_time(multi.peak_live_orders_ns()).c_str() : "-");
+    std::printf("  %-34s %15s  at %s, in %s books\n", "final", with_commas(orders_left).c_str(),
+                clock_time(multi.last_timestamp_ns()).c_str(),
+                with_commas(books_left_open).c_str());
+
+    std::printf("\nIntegrity, all books (each should be 0)\n");
+    count_line("unknown order references", sum.unknown_ref);
+    count_line("invariant violations", rep.invariant_failures);
     std::printf("\nProblems, all books (each should be 0)\n");
     std::printf("  unknown ref %" PRIu64 ", over-reduction %" PRIu64 ", zero-share reduce %" PRIu64
                 ", duplicate add %" PRIu64 ", invalid add %" PRIu64 ", replace ref reused %" PRIu64
@@ -538,8 +655,6 @@ int run_all(const Cli& cli, ByteSource& source) {
         std::printf("  %-14s locked %12" PRIu64 "   crossed %12" PRIu64 "\n", kPhases[p],
                     sum.locked[p], sum.crossed[p]);
     }
-    std::printf("\nAt %s: %" PRIu64 " orders resting in %" PRIu64 " books\n",
-                clock_time(multi.last_timestamp_ns()).c_str(), orders_left, books_left_open);
 
     std::sort(rows.begin(), rows.end(),
               [](const Row& a, const Row& b) { return a.messages > b.messages; });
@@ -576,6 +691,7 @@ int run_all(const Cli& cli, ByteSource& source) {
         std::printf("\nPer-symbol summary written to %s\n", summary_path.c_str());
     }
 
+    print_performance(secs, rep, "stock messages", stock_messages, sum.book_modifications);
     log.finish();
     if (print_strict_stop(rep)) return 2;
     const bool clean = rep.decode_errors == 0 && books_with_problems == 0 &&
@@ -691,7 +807,9 @@ std::optional<int> parse_args(int argc, char** argv, Cli& cli) {
             ok = text(str);
             if (ok) {
                 const auto date = parse_trading_date(str);
-                if (!date) std::fprintf(stderr, "error: --date needs YYYY-MM-DD, got \"%s\"\n", str.c_str());
+                if (!date)
+                    std::fprintf(stderr, "error: --date needs YYYY-MM-DD, got \"%s\"\n",
+                                 str.c_str());
                 ok = date.has_value();
                 if (ok) cli.trading_date = *date;
             }

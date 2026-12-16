@@ -27,9 +27,9 @@ struct BookSnapshot {
     std::string trading_date;  // YYYY-MM-DD, empty if unknown
     std::string symbol;
     std::uint16_t stock_locate = 0;
-    bool timed = false;              // a requested time (else a periodic, every-N snapshot)
-    std::uint64_t time_ns = 0;       // the snapshot's time: the requested T, or for a periodic
-                                     // snapshot the timestamp of the message just applied
+    bool timed = false;                // a requested time (else a periodic, every-N snapshot)
+    std::uint64_t time_ns = 0;         // the snapshot's time: the requested T, or for a periodic
+                                       // snapshot the timestamp of the message just applied
     std::uint64_t last_update_ns = 0;  // timestamp of the stock's last message at or before it
 
     // Book state.

@@ -886,3 +886,66 @@ TEST(ReplayDriver, StrictOnACleanFeedChangesNothing) {
     EXPECT_EQ(a.applied_messages, b.applied_messages);
     EXPECT_EQ(strict.book().find(1)->quantity, 50u);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Replay statistics (step 8): decoded vs stock-specific messages vs book modifications
+// ---------------------------------------------------------------------------------------------
+TEST(ReplayStatistics, SeparatesDecodedStockAndModifyingMessages) {
+    const std::vector<Msg> msgs = {
+        system_event('O', 1),
+        stock_directory(kMsft, "MSFT"),
+        stock_directory(kAapl, "AAPL"),
+        add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 10),  // modifies
+        add_order(kAapl, 2, 'S', 100, "AAPL", 1'010'000, 11),  // modifies (peak 2)
+        add_order(kMsft, 3, 'B', 100, "MSFT", 1'000'000, 12),  // other stock
+        executed(kAapl, 1, 40, 13),                            // modifies
+        cancel(kAapl, 1, 10, 14),                              // modifies
+        cancel(kAapl, 99, 10, 15),                             // unknown ref: no change
+        del(kAapl, 2, 16),                                     // modifies
+        replace(kAapl, 1, 5, 30, 1'000'100, 17),               // modifies
+        system_event('Q', 18),
+        del(kAapl, 5, 19),  // modifies: book empty
+    };
+    SingleStockFilter sink("AAPL");
+    const ReplayReport rep = run_driver(sink, msgs, ReplayOptions{});
+    const ReplayStats& s = sink.stats();
+    const std::uint64_t decoded = rep.frames - rep.decode_errors;
+    std::uint64_t aapl = 0;
+    for (const auto c : s.messages) aapl += c;
+
+    EXPECT_EQ(decoded, 13u);
+    EXPECT_EQ(sink.market_wide_messages(), 4u);  // O, two R, Q
+    EXPECT_EQ(sink.other_stock_messages(), 1u);
+    EXPECT_EQ(aapl, 8u);
+    EXPECT_EQ(sink.market_wide_messages() + sink.other_stock_messages() + aapl, decoded);
+    EXPECT_EQ(s.book_modifications, 7u);  // every AAPL message but the unknown-ref cancel
+    EXPECT_EQ(s.added_orders, 2u);
+    EXPECT_EQ(s.executions, 1u);
+    EXPECT_EQ(s.partial_cancels, 1u);
+    EXPECT_EQ(s.deleted_orders, 2u);
+    EXPECT_EQ(s.replaced_orders, 1u);
+    EXPECT_EQ(s.unknown_ref, 1u);
+    EXPECT_EQ(s.peak_orders, 2u);
+    EXPECT_EQ(s.peak_orders_ns, 11u);  // first reached by the second add
+    EXPECT_EQ(sink.book().order_count(), 0u);
+}
+
+TEST(ReplayStatistics, AllStocksFilterTracksLiveOrdersOverEveryBook) {
+    AllStocksFilter sink;
+    const ReplayReport rep =
+        run_driver(sink,
+                   {stock_directory(kAapl, "AAPL"), stock_directory(kMsft, "MSFT"),
+                    add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 10),
+                    add_order(kMsft, 2, 'B', 100, "MSFT", 1'000'000, 11),
+                    add_order(kMsft, 3, 'S', 100, "MSFT", 1'100'000, 12), del(kAapl, 1, 13),
+                    system_event('Q', 14), add_order(kAapl, 4, 'B', 100, "AAPL", 1'000'000, 15)},
+                   ReplayOptions{});
+    EXPECT_EQ(sink.peak_live_orders(), 3u);
+    EXPECT_EQ(sink.peak_live_orders_ns(), 12u);
+    EXPECT_EQ(sink.live_orders(), 3u);  // the peak was matched again, not exceeded
+    EXPECT_EQ(sink.market_wide_messages(), 3u);
+    EXPECT_EQ(rep.frames, 8u);
+    sink.reset();
+    EXPECT_EQ(sink.peak_live_orders(), 0u);
+    EXPECT_EQ(sink.market_wide_messages(), 0u);
+}
