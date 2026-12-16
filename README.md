@@ -215,6 +215,7 @@ apps/demo.cpp                     Small walkthrough executable
 include/orderbook/itch.hpp        ITCH 5.0 message structs, big-endian reader, decode()
 include/orderbook/itch_stream.hpp Gzip/memory byte sources + BinaryFILE frame reader
 include/orderbook/itch_stats.hpp  One-pass counter: per-type counts, directory, ticker checks
+include/orderbook/symbol_directory.hpp  Ticker <-> stock locate for one trading day
 include/orderbook/itch_replay.hpp SymbolBook, Replayer (one ticker), MultiReplayer (all stocks)
 src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
@@ -224,6 +225,7 @@ apps/itch_directory.cpp           Symbol -> stock locate listing (ob_itch_direct
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
+tests/symbol_directory_test.cpp   SymbolDirectory tests (conflicts, clear, per-day reset)
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)

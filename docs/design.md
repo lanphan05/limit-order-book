@@ -346,3 +346,43 @@ Write one entry per decision or optimization. Interviewers love this.
   finds AAPL. User input goes through `normalize_ticker` (trim, upper-case, same character
   rule), so both sides reach the same form.
 - **Real file:** 0 invalid Stock fields in the 30 Dec 2019 directory (8,906 entries).
+
+### 2026-12-16: Step 4.3: `SymbolDirectory` (replaces `StockDirectoryIndex`)
+- **Context:** stage 1's `StockDirectoryIndex` was a one-way `symbol -> locate` map that kept the
+  first entry for a symbol and called every other case a "duplicate". It is renamed and extended
+  rather than duplicated (`include/orderbook/symbol_directory.hpp`).
+- **Data structures:** `std::unordered_map<std::string, std::uint16_t>` (ticker -> locate) and
+  `std::unordered_map<std::uint16_t, std::string>` (locate -> ticker). The reverse map is what
+  lets a conflict be detected (a second symbol claiming a used locate) and lets reports and the
+  all-symbols mode name a stock from the locate a message carries.
+- **Operations** (snake_case, as in the rest of the code):
+
+  | Requested | Here | Missing entry |
+  | --- | --- | --- |
+  | `registerSymbol(symbol, locate)` | `register_symbol(symbol, locate)`, `add(const StockDirectory&)` | - |
+  | `getLocate(symbol)` | `locate(symbol)` | `std::nullopt` |
+  | `getSymbol(locate)` | `symbol(locate)` (a `string_view` into the directory) | `std::nullopt` |
+  | `containsSymbol(symbol)` | `contains(symbol)` | `false` |
+  | `clear()` | `clear()` | - |
+
+- **Duplicates and conflicts are explicit** (`RegisterResult`): `Added`; `AlreadyRegistered`
+  (same pair again, harmless); `SymbolConflict` (symbol already has another locate);
+  `LocateConflict` (locate already has another symbol); `InvalidSymbol` (empty, over 8,
+  space or non-printable); `InvalidLocate` (0, reserved for market-wide messages). Anything but
+  `Added` leaves both maps untouched, so they always mirror each other exactly. The replayers
+  create or select a book only on `Added`: a stock whose identity is ambiguous never gets
+  messages, and two stocks can never share a book.
+- **Complexity.** A hash-map lookup hashes the key (O(k) for a k-character symbol, k <= 8, so
+  effectively constant) and then searches one bucket. With a reasonable hash and the load
+  factor kept at or below 1 by rehashing, a bucket holds O(1) entries on average, so
+  `locate`, `symbol`, `contains` and `register_symbol` are O(1) average. The worst case is
+  O(n) when many keys collide in one bucket, which needs adversarial keys. Insertion is
+  amortised O(1): an occasional rehash is O(n) but happens geometrically rarely. Symbols fit
+  `std::string`'s small-string buffer, so making a lookup key does not allocate. Memory is O(n)
+  for n symbols (two nodes per symbol, about 9,000 per day). None of this is on the per-order
+  hot path: the replayers resolve the locate once and then route by the 16-bit locate (an
+  integer compare, or a direct array index in `MultiReplayer`).
+- **Reset per trading day.** `ReplaySink::reset()` clears the directory, phase, counters and
+  books; `replay()` calls it first because one source is one trading day and its locates mean
+  nothing for another day. A test replays two days where locate 13 is AAPL on day 1 and AAL
+  on day 2, and checks nothing from day 1 survives.

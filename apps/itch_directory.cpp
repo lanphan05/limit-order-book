@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     }
 
     FrameReader reader(source);
-    StockDirectoryIndex index;
+    SymbolDirectory index;
     std::vector<StockDirectory> entries;  // in feed order
     std::uint64_t frames = 0, duplicates = 0, invalid = 0, last_ts = 0;
     bool open_seen = false;
@@ -98,19 +98,21 @@ int main(int argc, char** argv) {
         if (decode(payload, msg).status != DecodeStatus::Ok) continue;
         if (const auto* d = std::get_if<StockDirectory>(&msg)) {
             last_ts = d->header.timestamp_ns;
-            switch (index.add(*d)) {
-                case StockDirectoryIndex::AddResult::Added:
+            using R = SymbolDirectory::RegisterResult;
+            const R result = index.add(*d);
+            switch (result) {
+                case R::Added:
                     entries.push_back(*d);
                     break;
-                case StockDirectoryIndex::AddResult::Duplicate:
+                case R::AlreadyRegistered:
                     ++duplicates;
                     break;
-                case StockDirectoryIndex::AddResult::InvalidSymbol:
+                default:  // conflicts and invalid entries
                     ++invalid;
                     if (invalid <= 5) {
-                        std::fprintf(stderr, "warning: locate %u: Stock field \"%.8s\" is %s\n",
+                        std::fprintf(stderr, "warning: locate %u, Stock field \"%.8s\": %s\n",
                                      d->header.stock_locate, d->stock.data(),
-                                     symbol_status_name(normalize_symbol(d->stock).status));
+                                     register_result_name(result));
                     }
                     break;
             }
@@ -124,7 +126,7 @@ int main(int argc, char** argv) {
 
     std::printf("Stock Directory of %s\n", path.c_str());
     std::printf("  %zu symbols from %" PRIu64 " frames (%s), last entry at %s, duplicates %" PRIu64
-                ", invalid symbols %" PRIu64 "\n",
+                ", rejected (conflict or invalid) %" PRIu64 "\n",
                 entries.size(), frames,
                 full_day ? "whole file" : (open_seen ? "up to the market open" : "whole file"),
                 clock_time(last_ts).c_str(), duplicates, invalid);

@@ -56,13 +56,25 @@ const StockDirectory* FeedState::observe(const Message& msg) {
         return nullptr;
     }
     if (const auto* r = std::get_if<StockDirectory>(&msg)) {
-        if (directory_.add(*r) == StockDirectoryIndex::AddResult::InvalidSymbol) {
-            ++invalid_symbols_;
-            return nullptr;  // never route messages to a stock we cannot name
-        }
-        return r;
+        const auto result = directory_.add(*r);
+        ++results_[static_cast<std::size_t>(result)];
+        // Only a new, valid, non-conflicting entry may create or select a book: never route
+        // messages to a stock we cannot name or whose identity is ambiguous.
+        return result == SymbolDirectory::RegisterResult::Added ? r : nullptr;
     }
     return nullptr;
+}
+
+void FeedState::reset() {
+    directory_.clear();
+    phase_ = MarketPhase::PreMarket;
+    last_ts_ = 0;
+    results_.fill(0);
+}
+
+std::uint64_t FeedState::invalid_symbols() const {
+    return directory_results(SymbolDirectory::RegisterResult::InvalidSymbol) +
+           directory_results(SymbolDirectory::RegisterResult::InvalidLocate);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,7 +228,7 @@ Replayer::Replayer(std::string ticker) : book_(std::move(ticker), 0) {}
 
 bool Replayer::on_message(const Message& msg) {
     if (const StockDirectory* r = feed_.observe(msg)) {
-        // First entry wins, as in StockDirectoryIndex.
+        // Added entries are unique per symbol and per locate, so this matches at most once.
         if (!locate_ && normalize_symbol(r->stock).symbol == book_.symbol()) {
             locate_ = r->header.stock_locate;
             book_.set_locate(*locate_);
@@ -239,6 +251,13 @@ bool Replayer::check_invariants(std::string* error) const {
     return book_.book().check_invariants(error);
 }
 
+void Replayer::reset() {
+    feed_.reset();
+    book_ = SymbolBook(book_.symbol(), 0);
+    locate_.reset();
+    other_stock_messages_ = 0;
+}
+
 // ---------------------------------------------------------------------------------------------
 // MultiReplayer (every stock, one book each)
 // ---------------------------------------------------------------------------------------------
@@ -246,15 +265,12 @@ MultiReplayer::MultiReplayer() : books_(std::size_t{1} << 16) {}
 
 bool MultiReplayer::on_message(const Message& msg) {
     if (const StockDirectory* r = feed_.observe(msg)) {
+        // Added: the directory guarantees a valid, non-zero locate used by no other symbol, so
+        // the slot is empty and two stocks can never share a book.
         const std::uint16_t locate = r->header.stock_locate;
-        if (locate == 0) return false;  // 0 is reserved for market-wide messages
-        if (books_[locate]) {
-            ++duplicate_locate_;  // keep the first book; never mix two stocks in one
-        } else {
-            books_[locate] = std::make_unique<SymbolBook>(
-                std::string(normalize_symbol(r->stock).symbol), locate);
-            ++symbol_count_;
-        }
+        books_[locate] =
+            std::make_unique<SymbolBook>(std::string(normalize_symbol(r->stock).symbol), locate);
+        ++symbol_count_;
         return false;
     }
     if (std::holds_alternative<StockDirectory>(msg)) return false;  // rejected R, see FeedState
@@ -267,6 +283,13 @@ bool MultiReplayer::on_message(const Message& msg) {
     }
     book->apply(msg, feed_.phase(), &execution_listener);
     return true;
+}
+
+void MultiReplayer::reset() {
+    feed_.reset();
+    for (auto& b : books_) b.reset();
+    symbol_count_ = 0;
+    unregistered_ = 0;
 }
 
 const SymbolBook* MultiReplayer::find(std::string_view symbol) const {
@@ -289,6 +312,8 @@ ReplayReport replay(ByteSource& source, ReplaySink& sink, const ReplayOptions& o
     FrameReader reader(source);
     Message msg;
     Bytes payload;
+
+    sink.reset();  // one source = one trading day: locates from an earlier day mean nothing here
 
     auto audit = [&] {
         ++r.invariant_checks;

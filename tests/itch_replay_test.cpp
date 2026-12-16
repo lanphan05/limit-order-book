@@ -489,16 +489,16 @@ TEST(Symbol, InvalidFieldsAreReportedExplicitly) {
 }
 
 TEST(Symbol, DirectoryLookupIgnoresPaddingAndRejectsInvalidEntries) {
-    StockDirectoryIndex index;
+    SymbolDirectory index;
     Message m;
     auto entry = [&](std::uint16_t locate, std::string_view sym) {
         const Msg msg = stock_directory(locate, sym);
         EXPECT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), m).status, DecodeStatus::Ok);
         return index.add(std::get<StockDirectory>(m));
     };
-    using AR = StockDirectoryIndex::AddResult;
+    using AR = SymbolDirectory::RegisterResult;
     EXPECT_EQ(entry(13, "AAPL"), AR::Added);
-    EXPECT_EQ(entry(14, "AAPL"), AR::Duplicate);
+    EXPECT_EQ(entry(14, "AAPL"), AR::SymbolConflict);
     EXPECT_EQ(entry(15, ""), AR::InvalidSymbol);       // all spaces
     EXPECT_EQ(entry(16, " MSFT"), AR::InvalidSymbol);  // leading space
     EXPECT_EQ(index.size(), 1u);

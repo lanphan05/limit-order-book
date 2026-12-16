@@ -23,6 +23,7 @@
 // Problems (unknown references, over-executions, duplicate adds, a locked or crossed book) are
 // counted, never fatal, so a whole day can be audited in one pass.
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -35,6 +36,7 @@
 #include "orderbook/itch_stats.hpp"
 #include "orderbook/itch_stream.hpp"
 #include "orderbook/order_book.hpp"
+#include "orderbook/symbol_directory.hpp"
 
 namespace ob::itch {
 
@@ -144,22 +146,30 @@ class SymbolBook {
 // phase from System Events and the latest timestamp.
 class FeedState {
   public:
-    // Handles market-wide messages. Returns the Stock Directory message if `msg` is one (after
-    // registering it), so the caller can react to it; nullptr otherwise.
+    // Handles market-wide messages. For a Stock Directory message, registers it and returns it
+    // only if it was newly Added (a stock the caller has not seen); nullptr otherwise. Rejected
+    // and repeated entries are counted by result, never routed.
     const StockDirectory* observe(const Message& msg);
 
-    const StockDirectoryIndex& directory() const { return directory_; }
+    // Forgets the directory, phase and counters: a new trading day starts from nothing.
+    void reset();
+
+    const SymbolDirectory& directory() const { return directory_; }
     MarketPhase phase() const { return phase_; }
     std::uint64_t last_timestamp_ns() const { return last_ts_; }
     bool market_opened() const { return phase_ != MarketPhase::PreMarket; }
-    // Stock Directory messages whose Stock field failed normalize_symbol (not registered).
-    std::uint64_t invalid_symbols() const { return invalid_symbols_; }
+    // Stock Directory messages by registration result.
+    std::uint64_t directory_results(SymbolDirectory::RegisterResult r) const {
+        return results_[static_cast<std::size_t>(r)];
+    }
+    // Entries not registered because the symbol or locate was invalid.
+    std::uint64_t invalid_symbols() const;
 
   private:
-    StockDirectoryIndex directory_;
+    SymbolDirectory directory_;
     MarketPhase phase_ = MarketPhase::PreMarket;
     std::uint64_t last_ts_ = 0;
-    std::uint64_t invalid_symbols_ = 0;
+    std::array<std::uint64_t, 6> results_{};  // indexed by RegisterResult
 };
 
 // What replay() drives.
@@ -170,6 +180,9 @@ class ReplaySink {
     virtual bool on_message(const Message& msg) = 0;
     // Runs OrderBook::check_invariants on every book. False and the first error on failure.
     virtual bool check_invariants(std::string* error) const = 0;
+    // Back to the freshly constructed state (empty directory and books). replay() calls it first,
+    // because stock locates are only valid for the trading day that assigned them.
+    virtual void reset() = 0;
 };
 
 // Replays ONE ticker. The ticker is resolved to its stock locate from the Stock Directory ('R')
@@ -182,13 +195,15 @@ class Replayer final : public ReplaySink {
 
     bool on_message(const Message& msg) override;
     bool check_invariants(std::string* error) const override;
+    void reset() override;
 
     // Called for every E and C that executed shares of a resting order.
     std::function<void(const Execution&)> execution_listener;
 
     const OrderBook& book() const { return book_.book(); }
     const ReplayStats& stats() const { return book_.stats(); }
-    const StockDirectoryIndex& directory() const { return feed_.directory(); }
+    const SymbolDirectory& directory() const { return feed_.directory(); }
+    const FeedState& feed() const { return feed_; }
     const std::string& ticker() const { return book_.symbol(); }
     // The ticker's stock locate, once its Stock Directory message has been seen.
     std::optional<std::uint16_t> locate() const { return locate_; }
@@ -214,6 +229,7 @@ class MultiReplayer final : public ReplaySink {
 
     bool on_message(const Message& msg) override;
     bool check_invariants(std::string* error) const override;
+    void reset() override;
 
     std::function<void(const Execution&)> execution_listener;
 
@@ -230,12 +246,17 @@ class MultiReplayer final : public ReplaySink {
     }
 
     std::size_t symbol_count() const { return symbol_count_; }
-    const StockDirectoryIndex& directory() const { return feed_.directory(); }
+    const SymbolDirectory& directory() const { return feed_.directory(); }
+    const FeedState& feed() const { return feed_; }
     MarketPhase phase() const { return feed_.phase(); }
     std::uint64_t last_timestamp_ns() const { return feed_.last_timestamp_ns(); }
     // Stock messages whose locate had no Stock Directory entry yet (skipped).
     std::uint64_t unregistered_locate_messages() const { return unregistered_; }
-    std::uint64_t duplicate_locate_entries() const { return duplicate_locate_; }
+    // Directory entries rejected because their symbol or locate was already mapped elsewhere.
+    std::uint64_t duplicate_locate_entries() const {
+        return feed_.directory_results(SymbolDirectory::RegisterResult::SymbolConflict) +
+               feed_.directory_results(SymbolDirectory::RegisterResult::LocateConflict);
+    }
     std::uint64_t invalid_directory_symbols() const { return feed_.invalid_symbols(); }
 
   private:
@@ -243,7 +264,6 @@ class MultiReplayer final : public ReplaySink {
     std::vector<std::unique_ptr<SymbolBook>> books_;  // indexed by stock locate, 65536 slots
     std::size_t symbol_count_ = 0;
     std::uint64_t unregistered_ = 0;
-    std::uint64_t duplicate_locate_ = 0;
 };
 
 struct ReplayOptions {
