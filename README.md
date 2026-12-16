@@ -145,15 +145,32 @@ matching (ITCH reports executions that already happened).
 
 ```bash
 cmake --build build -j --target ob_itch_replay
-./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --check-every 10000 \
-    --snapshot-every 100000 --snapshot-csv aapl_snapshots.csv --depth 5
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --depth 10 --strict \
+    --snapshot-times 09:30,12:00,16:00 --output snapshots.csv
+./build/ob_itch_replay --help     # every option
 ```
 
-It reports per-type counts, shares executed and cancelled, reference problems (unknown ref,
-over-execution, duplicate add, ...), invariant-check failures, locked/crossed counts split into
-pre-market / regular hours / post-market (from System Event `Q` and `M`), and the final top of
-book. `--snapshot-csv` writes the top `--depth` levels every N ticker messages. Exit code 0 means
-a clean replay.
+| Option | What it does |
+|---|---|
+| `--ticker SYM` / `--all-symbols` | one stock, or every stock in its own book |
+| `--depth N` | price levels per side to print and snapshot (default 5) |
+| `--snapshot-times LIST` | book at these times of day (`09:30,12:00,16:00`; `HH:MM[:SS[.fraction]]`): the book after every message stamped up to that time |
+| `--snapshot-every N` | book every N ticker messages |
+| `--output FILE` | snapshots as CSV: `snapshot,timestamp_ns,time,side,level,price,price_ticks,shares,orders` (without it, timed snapshots are printed in the summary) |
+| `--strict` | stop at the first malformed frame, replay problem or invariant failure (exit 2) |
+| `--verbose` | report every error, not just the first 10 of each kind, plus progress every 10M frames |
+| `--check-every N`, `--limit N`, `--stop-at-open` | invariant checks, stop after N frames, give up at 09:30 on an unknown ticker |
+| `--summary-csv FILE`, `--top N` | `--all-symbols` only: per-symbol CSV, busiest N symbols |
+
+The `.gz` is streamed through zlib in 1 MiB chunks: the AAPL replay of the 3.5 GB file peaks at
+11.5 MB of memory. Malformed frames (frame number, type, length, reason) and replay problems
+(time, symbol, message type, order ref, what was wrong) go to stderr as they happen. The summary
+on stdout gives per-type counts, shares executed and cancelled, problem counts, invariant
+checks, locked/crossed counts per market phase, halts, the snapshots and the final book.
+
+Exit codes: 0 clean; 1 usage, input or output file error; 2 replay errors (malformed frames,
+replay problems, invariant failure, crossed during regular hours, a `--strict` stop) or a feed
+that ended early (truncated or corrupt `.gz`); 3 the ticker is not in the feed.
 
 **One file, many books.** An ITCH file carries every Nasdaq security's events for the day,
 interleaved. Each security has its own book, identified in the feed by a 2-byte *stock locate*

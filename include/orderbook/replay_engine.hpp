@@ -36,6 +36,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "orderbook/itch.hpp"
 #include "orderbook/itch_stats.hpp"
@@ -60,6 +61,29 @@ struct Execution {
     Quantity shares = 0;
     bool with_price = false;  // true for C
     bool printable = true;    // C only: false means the shares print later in a cross
+};
+
+// A message the book could not apply as given (the counters in ReplayStats, one by one).
+enum class ReplayProblem : std::uint8_t {
+    UnknownRef,          // E/C/X/D/U for a ref that is not resting
+    OverReduction,       // E/C/X for more shares than remain
+    ZeroShareReduction,  // E/C/X for 0 shares
+    DuplicateAdd,        // A/F for a ref already resting
+    InvalidAdd,          // A/F/U with price 0 or zero shares
+    ReplaceRefReused,    // U whose new ref is already resting
+    SymbolMismatch,      // A/F/H whose Stock field disagrees with the directory
+};
+
+const char* replay_problem_name(ReplayProblem p);
+
+// One replay problem, as reported to a problem listener.
+struct BookProblem {
+    ReplayProblem kind = ReplayProblem::UnknownRef;
+    char type = 0;  // ITCH message type
+    std::uint64_t timestamp_ns = 0;
+    std::uint16_t stock_locate = 0;
+    std::uint64_t order_ref = 0;  // the ref the message names (U: the original ref)
+    std::string_view symbol;      // the book's symbol; valid during the call
 };
 
 // Market phase from System Event messages ('Q' start of market hours, 'M' end of market hours).
@@ -124,9 +148,10 @@ class ReplayEngine {
     // Applies one message of this stock: A/F/E/C/X/D/U change the book, H updates the stock's
     // trading state, anything else (trades, NOII, ...) is only counted. `phase` labels
     // locked/crossed counts. `listener` (may be null) is called for every E and C that executed
-    // shares.
+    // shares. `problems` (may be null) is called for every message counted as a problem.
     void apply(const Message& msg, MarketPhase phase,
-               const std::function<void(const Execution&)>* listener);
+               const std::function<void(const Execution&)>* listener,
+               const std::function<void(const BookProblem&)>* problems = nullptr);
 
     const OrderBook& book() const { return book_; }
     const ReplayStats& stats() const { return stats_; }
@@ -149,6 +174,8 @@ class ReplayEngine {
     void on_replace(const OrderReplace& u);
     // Applies a reduce and records its problems. Returns true if shares were removed.
     bool reduce(std::uint64_t ref, Quantity shares);
+    // Counts a problem for the message being applied and tells the problem listener.
+    void note(ReplayProblem kind, std::uint64_t ref);
     void check_top_of_book(std::uint64_t ts, MarketPhase phase);
 
     std::string symbol_;
@@ -156,6 +183,9 @@ class ReplayEngine {
     OrderBook book_;
     ReplayStats stats_;
     char trading_state_ = 0;
+    // Set for the duration of apply(): the message being applied and the problem listener.
+    const Header* current_ = nullptr;
+    const std::function<void(const BookProblem&)>* problems_ = nullptr;
 };
 
 }  // namespace ob::itch

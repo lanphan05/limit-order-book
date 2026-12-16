@@ -93,7 +93,7 @@ bool SingleStockFilter::on_message(const Message& msg) {
             locate_ = locate;
             book_.set_locate(locate);
             for (auto& item : pending_.release(locate)) {
-                book_.apply(item.msg, item.phase, &execution_listener);
+                book_.apply(item.msg, item.phase, &execution_listener, &problem_listener);
                 book_.count_pending_applied();
             }
             pending_discarded_ += pending_.discard_all();  // the rest are other stocks
@@ -114,7 +114,7 @@ bool SingleStockFilter::on_message(const Message& msg) {
             return false;
         }
         // 4-5. Forward to the selected stock's book.
-        book_.apply(msg, feed_.phase(), &execution_listener);
+        book_.apply(msg, feed_.phase(), &execution_listener, &problem_listener);
         return true;
     }
     // Not resolved yet. A locate the directory already gives to another stock is not ours;
@@ -146,6 +146,12 @@ void SingleStockFilter::reset() {
 AllStocksFilter::AllStocksFilter(std::size_t pending_capacity)
     : books_(std::size_t{1} << 16), pending_(pending_capacity) {}
 
+void AllStocksFilter::apply(ReplayEngine& book, const Message& msg, MarketPhase phase) {
+    const std::uint64_t before = book.stats().problems();
+    book.apply(msg, phase, &execution_listener, &problem_listener);
+    problems_ += book.stats().problems() - before;
+}
+
 bool AllStocksFilter::on_message(const Message& msg) {
     if (const StockDirectory* r = feed_.observe(msg)) {
         // Added: the directory guarantees a valid, non-zero locate used by no other symbol, so
@@ -156,7 +162,7 @@ bool AllStocksFilter::on_message(const Message& msg) {
         ++symbol_count_;
         // Apply what arrived for this locate before its entry, in the original order.
         for (auto& item : pending_.release(locate)) {
-            books_[locate]->apply(item.msg, item.phase, &execution_listener);
+            apply(*books_[locate], item.msg, item.phase);
             books_[locate]->count_pending_applied();
         }
         return false;
@@ -170,7 +176,7 @@ bool AllStocksFilter::on_message(const Message& msg) {
         pending_.hold(h->stock_locate, msg, feed_.phase());
         return false;
     }
-    book->apply(msg, feed_.phase(), &execution_listener);
+    apply(*book, msg, feed_.phase());
     return true;
 }
 
@@ -179,6 +185,7 @@ void AllStocksFilter::reset() {
     for (auto& b : books_) b.reset();
     symbol_count_ = 0;
     unregistered_ = 0;
+    problems_ = 0;
     pending_.reset();
 }
 

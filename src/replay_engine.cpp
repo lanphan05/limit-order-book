@@ -14,13 +14,36 @@ std::size_t phase_index(MarketPhase p) {
 
 }  // namespace
 
+const char* replay_problem_name(ReplayProblem p) {
+    switch (p) {
+        case ReplayProblem::UnknownRef:
+            return "unknown order ref";
+        case ReplayProblem::OverReduction:
+            return "more shares than remain";
+        case ReplayProblem::ZeroShareReduction:
+            return "zero-share reduce";
+        case ReplayProblem::DuplicateAdd:
+            return "add for a ref already resting";
+        case ReplayProblem::InvalidAdd:
+            return "zero price or zero shares";
+        case ReplayProblem::ReplaceRefReused:
+            return "replace to a ref already resting";
+        case ReplayProblem::SymbolMismatch:
+            return "stock field differs from the directory";
+    }
+    return "?";
+}
+
 // ---------------------------------------------------------------------------------------------
 // ReplayEngine
 // ---------------------------------------------------------------------------------------------
 void ReplayEngine::apply(const Message& msg, MarketPhase phase,
-                         const std::function<void(const Execution&)>* listener) {
+                         const std::function<void(const Execution&)>* listener,
+                         const std::function<void(const BookProblem&)>* problems) {
     const Header* h = message_header(msg);
     if (h == nullptr) return;
+    current_ = h;
+    problems_ = problems;
     ++stats_.messages[static_cast<unsigned char>(h->type)];
 
     if (const auto* a = std::get_if<AddOrder>(&msg)) {
@@ -46,9 +69,39 @@ void ReplayEngine::apply(const Message& msg, MarketPhase phase,
     check_top_of_book(h->timestamp_ns, phase);
 }
 
+void ReplayEngine::note(ReplayProblem kind, std::uint64_t ref) {
+    switch (kind) {
+        case ReplayProblem::UnknownRef:
+            ++stats_.unknown_ref;
+            break;
+        case ReplayProblem::OverReduction:
+            ++stats_.over_reduction;
+            break;
+        case ReplayProblem::ZeroShareReduction:
+            ++stats_.zero_share_reduction;
+            break;
+        case ReplayProblem::DuplicateAdd:
+            ++stats_.duplicate_add_ref;
+            break;
+        case ReplayProblem::InvalidAdd:
+            ++stats_.invalid_add;
+            break;
+        case ReplayProblem::ReplaceRefReused:
+            ++stats_.replace_ref_reused;
+            break;
+        case ReplayProblem::SymbolMismatch:
+            ++stats_.symbol_mismatch;
+            break;
+    }
+    if (problems_ != nullptr && *problems_ && current_ != nullptr) {
+        (*problems_)(BookProblem{kind, current_->type, current_->timestamp_ns,
+                                 current_->stock_locate, ref, symbol_});
+    }
+}
+
 void ReplayEngine::on_trading_action(const StockTradingAction& t) {
     ++stats_.trading_actions;
-    if (normalize_symbol(t.stock).symbol != symbol_) ++stats_.symbol_mismatch;
+    if (normalize_symbol(t.stock).symbol != symbol_) note(ReplayProblem::SymbolMismatch, 0);
     if (t.trading_state == trading_state_) return;  // repeated state: not a transition
     switch (t.trading_state) {
         case 'H':
@@ -70,17 +123,19 @@ void ReplayEngine::on_trading_action(const StockTradingAction& t) {
 }
 
 void ReplayEngine::on_add(const AddOrder& a) {
-    if (normalize_symbol(a.stock).symbol != symbol_) ++stats_.symbol_mismatch;
+    if (normalize_symbol(a.stock).symbol != symbol_) {
+        note(ReplayProblem::SymbolMismatch, a.order_ref);
+    }
     switch (book_.add_resting(a.order_ref, a.side, to_ticks(a.price), a.shares)) {
         case Result::Ok:
             ++stats_.added_orders;
             stats_.added_shares += a.shares;
             break;
         case Result::DuplicateId:
-            ++stats_.duplicate_add_ref;
+            note(ReplayProblem::DuplicateAdd, a.order_ref);
             break;
         default:
-            ++stats_.invalid_add;
+            note(ReplayProblem::InvalidAdd, a.order_ref);
             break;  // InvalidPrice / ZeroQuantity
     }
 }
@@ -93,13 +148,13 @@ bool ReplayEngine::reduce(std::uint64_t ref, Quantity shares) {
             ++stats_.orders_removed_by_execution_or_cancel;
             return true;
         case Result::UnknownId:
-            ++stats_.unknown_ref;
+            note(ReplayProblem::UnknownRef, ref);
             return false;
         case Result::QuantityTooLarge:
-            ++stats_.over_reduction;
+            note(ReplayProblem::OverReduction, ref);
             return false;
         case Result::ZeroQuantity:
-            ++stats_.zero_share_reduction;
+            note(ReplayProblem::ZeroShareReduction, ref);
             return false;
         default:
             return false;  // not returned by reduce
@@ -148,7 +203,7 @@ void ReplayEngine::on_delete(const OrderDelete& d) {
     if (book_.cancel(d.order_ref)) {
         ++stats_.deleted_orders;
     } else {
-        ++stats_.unknown_ref;
+        note(ReplayProblem::UnknownRef, d.order_ref);
     }
 }
 
@@ -160,13 +215,13 @@ void ReplayEngine::on_replace(const OrderReplace& u) {
             ++stats_.replaced_orders;
             break;
         case Result::UnknownId:
-            ++stats_.unknown_ref;
+            note(ReplayProblem::UnknownRef, u.original_order_ref);
             break;
         case Result::DuplicateId:
-            ++stats_.replace_ref_reused;
+            note(ReplayProblem::ReplaceRefReused, u.new_order_ref);
             break;
         default:
-            ++stats_.invalid_add;
+            note(ReplayProblem::InvalidAdd, u.new_order_ref);
             break;  // InvalidPrice / ZeroQuantity
     }
 }

@@ -518,3 +518,30 @@ Write one entry per decision or optimization. Interviewers love this.
     pre-decompressed file or a parallel inflate would lift it.
   - Cross-book views (a market-wide snapshot at time T, top-N totals) need a barrier: the reader
     inserts a marker into every queue and the snapshot is taken when all workers reach it.
+
+### 2026-12-16: Step 5: historical replay application (`ob_itch_replay`)
+- **Kept:** the app stays `apps/itch_replay.cpp` built as `ob_itch_replay`, the same
+  `apps/<name>.cpp` -> `ob_<name>` convention as `ob_itch_stats` and `ob_itch_directory`.
+  Streaming (GzipFileSource + FrameReader, 1 MiB buffer), the stage 1 decoder, sequential
+  replay, the final summary and the CMake target were already in place.
+- **Added to the library** (all usable without the CLI, and tested):
+  - `ReplayEngine` names every problem it counts (`ReplayProblem`, `BookProblem`: kind, message
+    type, time, locate, ref, symbol) and reports it to an optional listener. `StockFilter`
+    gained `problem_count()` and the filters a `problem_listener`.
+  - `ReplayOptions`: `on_decode_error` (frame number, type byte, length, status, reason),
+    `stop_on_error` (strict), `snapshot_times_ns` + `on_snapshot_time`, `progress_every` +
+    `on_progress`. `ReplayReport`: `replay_problems`, `stopped_on_error` + `stop_reason`,
+    `snapshots_taken` / `snapshots_missed`, `complete()`.
+  - `parse_time_of_day` / `format_time_of_day`.
+- **Snapshot-time semantics:** the snapshot for T is the book after every message stamped
+  <= T, taken just before the first message stamped after T. A time after the last message is
+  taken at the end only if the whole feed was read; after `--limit`, a stop or an error it is
+  reported as missed, because the book at T is unknown.
+- **Strict mode** stops at the first malformed frame, the first message counted as a replay
+  problem, or the first failed invariant check. Without it these are counted and the replay
+  carries on, so a whole day can be audited in one pass. Truncated or corrupt input always
+  ends the replay (nothing after it can be framed) and exits 2.
+- **Real file:** `--ticker AAPL --strict --depth 10 --snapshot-times 09:30,12:00,16:00` exits 0
+  in 70 s. AAPL had 835 orders resting at 09:30 (best 289.53 / 289.74), 21,657 at 12:00
+  (290.45 / 290.49) and 27,106 at 16:00 (291.63 / 291.73). Peak memory 11.5 MB. A file cut
+  to 3 MB exits 2 with "unexpected end of file" on stderr.
