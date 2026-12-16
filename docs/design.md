@@ -166,3 +166,39 @@ Write one entry per decision or optimization. Interviewers love this.
   counted but only their header is decoded. The order check is bookkeeping (ref -> shares
   left), not a book: no price levels or priority yet. Unit tests use hand-built fixtures, so
   CI never sees the real file; the real-file run above is manual.
+
+### 2026-12-16: ITCH replay into the order book, stage 2 (`include/orderbook/itch_replay.hpp`)
+- **Context:** rebuild one stock's book from the decoded ITCH stream. ITCH is a record of what
+  already happened at the exchange, so the book must apply events, never decide them.
+- **Options considered:** drive the existing `add_limit` / `modify` (rejected: `add_limit`
+  matches a crossing add and would invent trades; `modify` takes a new total, not the shares
+  removed, and rejects zero); a separate replay-only book (rejected: duplicates the data
+  structure); a few small passive calls on the existing `OrderBook` (chosen).
+- **Choice and why:**
+  1. **New `OrderBook` calls, nothing existing changed.** `add_resting` (insert at the back of
+     the level, no matching), `reduce` (subtract shares in place so FIFO priority is kept; remove
+     at zero; reject unknown ids, zero and more than remains, book unchanged), `find` (side,
+     price, remaining shares by id), `depth` (top N levels) and `check_invariants` (O(n) audit:
+     every index entry points at the right list node, no empty levels, no zero-size orders).
+  2. **The ITCH order reference is the `OrderId`.** The existing `unordered_map` index already
+     gives O(1) average lookup by reference, so E/C/X/D/U never scan the book.
+  3. **Prices stay integers.** One book tick is one unit of ITCH Price(4) ($0.0001), so
+     `to_ticks` only widens `uint32` to `int64`.
+  4. **`U` = delete the original + passive add** of the new ref, price and shares on the
+     original's side (the message carries no side). The replacement joins the back of its level,
+     so it loses priority even at an unchanged price. A bad `U` (unknown original, new ref live,
+     zero price/shares) leaves the original untouched.
+  5. **`C` reduces the resting order at its own display price**; the execution price goes into
+     a separate `Execution` record (with the printable flag) and is never written into the book.
+  6. **Problems are counted, not fatal**, and the book is left unchanged by any rejected message.
+     Locked (bid == ask) and crossed (bid > ask) are counted per market phase, taken from System
+     Event `Q` (market open) and `M` (market close), rather than asserted.
+- **Result (real file, local only):** `ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker
+  AAPL --check-every 10000`, `g++ -O2`: 268,744,780 frames in 53 s. AAPL counts match stage 1
+  exactly (A 695,972 + F 2,772 = 698,744 adds, E 60,203, C 340, X 1,467, D 654,457, U 96,968);
+  every message applied with 0 reference problems, 152 invariant checks with 0 failures, the book
+  was never locked or crossed in any phase, and 0 orders were left at 20:05:00. All 340 `C`
+  executions were at a price different from the resting price.
+- **Known limitations:** one ticker per run. `volume_at` and `depth` walk each level (fine at
+  AAPL's book size; the week 3 level/pool redesign addresses it). Snapshots are by message count,
+  not wall-clock time.
