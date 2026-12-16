@@ -1,6 +1,8 @@
 #include "orderbook/order_book.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <utility>
 
 namespace ob {
 
@@ -113,6 +115,86 @@ std::vector<Trade> OrderBook::modify(OrderId id, Price new_price, Quantity new_q
     const Side side = loc.side;
     cancel(id);
     return add_limit(id, side, new_price, new_quantity);
+}
+
+bool OrderBook::add_resting(OrderId id, Side side, Price price, Quantity quantity) {
+    if (price <= 0 || quantity == 0 || index_.contains(id)) return false;
+    rest(Order{id, side, price, quantity});
+    return true;
+}
+
+OrderBook::ReduceResult OrderBook::reduce(OrderId id, Quantity quantity) {
+    if (quantity == 0) return ReduceResult::ZeroQuantity;
+    auto found = index_.find(id);
+    if (found == index_.end()) return ReduceResult::UnknownId;
+
+    Order& order = *found->second.it;
+    if (quantity > order.quantity) return ReduceResult::TooLarge;
+    if (quantity < order.quantity) {
+        order.quantity -= quantity;  // edited in place: FIFO position (time priority) is kept
+        return ReduceResult::Reduced;
+    }
+    cancel(id);
+    return ReduceResult::Removed;
+}
+
+std::optional<Order> OrderBook::find(OrderId id) const {
+    auto found = index_.find(id);
+    if (found == index_.end()) return std::nullopt;
+    return *found->second.it;
+}
+
+std::vector<OrderBook::LevelSummary> OrderBook::depth(Side side, std::size_t levels) const {
+    std::vector<LevelSummary> out;
+    auto collect = [&](const auto& book) {
+        for (auto it = book.begin(); it != book.end() && out.size() < levels; ++it) {
+            LevelSummary s{it->first, 0, it->second.size()};
+            for (const Order& o : it->second) s.quantity += o.quantity;
+            out.push_back(s);
+        }
+    };
+    if (side == Side::Buy) {
+        collect(bids_);
+    } else {
+        collect(asks_);
+    }
+    return out;
+}
+
+bool OrderBook::check_invariants(std::string* error) const {
+    auto fail = [error](std::string msg) {
+        if (error != nullptr) *error = std::move(msg);
+        return false;
+    };
+
+    std::size_t resting = 0;
+    auto check_side = [&](const auto& book, Side side) -> bool {
+        for (const auto& [price, level] : book) {
+            if (level.empty()) return fail("empty level at price " + std::to_string(price));
+            for (auto it = level.begin(); it != level.end(); ++it) {
+                ++resting;
+                const std::string where = "order " + std::to_string(it->id);
+                if (it->quantity == 0) return fail(where + " has zero quantity");
+                if (it->side != side) return fail(where + " is on the wrong side");
+                if (it->price != price) return fail(where + " is in the wrong level");
+                const auto idx = index_.find(it->id);
+                if (idx == index_.end()) return fail(where + " is not indexed");
+                const Locator& loc = idx->second;
+                if (loc.side != side || loc.price != price || &*loc.it != &*it) {
+                    return fail(where + ": index points somewhere else");
+                }
+            }
+        }
+        return true;
+    };
+    if (!check_side(bids_, Side::Buy) || !check_side(asks_, Side::Sell)) return false;
+    // Every resting order is indexed and points back at itself, so equal counts mean the index
+    // has no extra (stale) entries.
+    if (resting != index_.size()) {
+        return fail("index has " + std::to_string(index_.size()) + " entries but " +
+                    std::to_string(resting) + " orders are resting");
+    }
+    return true;
 }
 
 std::optional<Price> OrderBook::best_bid() const {
