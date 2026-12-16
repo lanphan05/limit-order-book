@@ -473,3 +473,48 @@ Write one entry per decision or optimization. Interviewers love this.
 - All replays use a 5-byte chunked `MemorySource` and `check_every = 1`, so frame reassembly and
   book invariants are checked on every message. 150 tests pass under GCC, GCC+ASan/UBSan and
   Clang.
+
+### 2026-12-16: Step 4.8: multi-symbol replay (memory, scaling, parallelism)
+- **Already in place:** `AllStocksFilter` (`--all-symbols`) keeps one independent `ReplayEngine`
+  (and so one `OrderBook`) per stock locate and routes each stock message by its header locate.
+  It is sequential. Step 4.7's interleaving test checks that every book built from the mixed
+  stream equals the same stock replayed alone.
+- **Container: `vector<unique_ptr<ReplayEngine>>` indexed by locate, not
+  `unordered_map<uint16_t, OrderBook>`.** The key is a 16-bit integer assigned densely
+  (1..8906 here), so a direct-address table is the simplest hash: one array index per message,
+  no hashing or probing, and at most 65,536 slots (512 KiB of pointers). `unique_ptr` keeps each
+  book at a fixed address, so references and the per-book index stay valid as books are added.
+  An `unordered_map` would also work, but would add a hash and a probe to every message.
+- **Memory, measured** (GCC 13 / libstdc++, 64-bit):
+  - Per resting order, about 115 B of heap: one `std::list` node (32 B `Order` + 16 B links) and
+    one `unordered_map` index node (8 B key + 24 B locator + 8 B link), plus bucket array. Malloc
+    headers bring it to roughly 140-150 B in RSS.
+  - Per price level: one `std::map` node holding an empty `std::list`, about 80 B.
+  - Per stock: `sizeof(ReplayEngine)` = 2,520 B (mostly `ReplayStats` counters); 8,906 stocks
+    cost about 22 MB even with empty books.
+  - Real file (throwaway scan of A/F/E/C/X/D/U over all 268.7 M frames): **peak 1,924,078 live
+    orders at 15:56**, 414,433 at the open, 0 at the end. 8,892 stocks have orders. The largest
+    single-stock peak is 37,068 (AMZN), the median is 120 and the 99th percentile is 1,922.
+  - Measured all-symbols replay of the first 100 M frames (to 11:07, 1.76 M orders resting):
+    **max RSS 304 MB**, 95 s, one core. The day's peak should land near 0.33 GB. Memory is
+    O(live orders + levels + stocks), independent of the number of messages.
+- **Scaling:** each message costs O(1) average for the index plus O(log L) for the level map.
+  Throughput in the single-threaded run was about 1.05 M messages per second. A read and decode
+  of the whole file alone takes about 63 s, and the all-symbols replay about 4 minutes, so roughly
+  three quarters of the time is book work. Load is very skewed: QQQ alone had 1.13 M messages
+  in the first 100 M frames, and SPY, IWM, TQQQ and AMD between 0.6 and 0.9 M each.
+- **Parallelism (not implemented; sequential correctness comes first):**
+  - Stocks are independent. Order refs are unique for the day and `U` keeps the stock, so no
+    message touches two books. Sharding by locate gives identical per-book results, provided
+    each book still sees its messages in feed order.
+  - Shape: one reader thread (gunzip, framing, decode, directory, system events) feeding N
+    workers, each owning a fixed set of locates, through single-producer single-consumer queues
+    carrying batches of decoded messages. Each worker owns its books, stats and pending buffer, so
+    the books need no locks. System events go to every worker in stream order.
+  - Shard assignment: `locate % N` is unbalanced given the skew above. Better: assign by
+    expected message count (the previous day's count, or a re-balance when a book is idle).
+  - Limits: gunzip is single-threaded and sets the floor (about 63 s of the run), so a
+    replay-plus-books speed-up tops out near 4x however many workers are added (Amdahl). A
+    pre-decompressed file or a parallel inflate would lift it.
+  - Cross-book views (a market-wide snapshot at time T, top-N totals) need a barrier: the reader
+    inserts a marker into every queue and the snapshot is taken when all workers reach it.

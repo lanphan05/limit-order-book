@@ -175,6 +175,9 @@ directory entry late): exit code 3, a clear error on stderr and similar symbols.
 **Every stock at once.** `--all-symbols` builds an independent book for each stock locate (made
 when its `R` message arrives) and prints totals, problems summed over all books, and the
 busiest `--top N` symbols; `--summary-csv FILE` writes one row per symbol.
+On the 2019-12-30 file at most 1.92 million orders rest at once (15:56), so all 8,906 books
+together need roughly 0.3 GB; the replay is single-threaded (see `docs/design.md`, step 4.8,
+for memory, scaling and how it could be split across threads).
 
 ```bash
 ./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker msft
