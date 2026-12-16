@@ -606,3 +606,29 @@ Write one entry per decision or optimization. Interviewers love this.
   Built always; skips without the file; registered with ctest only with `-DOB_DATA_TESTS=ON`
   (label `data`). 7/7 pass on 2019-12-30 in 80 s. `docs/testing.md` explains why internal
   consistency is not proof of historical accuracy.
+
+### 2026-12-16: Steps 10-11: README section and code-quality review
+- README: the market-data material is now one section, "Historical Market Data Replay"
+  (motivation, terms, ITCH overview, message types, replay vs matching, locate filtering,
+  architecture diagram, build/replay, data download, real AAPL output and results, snapshots,
+  error handling, testing, complexity, limitations, future optimisations). Every number in it
+  comes from a run recorded in this file or in docs/testing.md.
+- Review of the branch against the step 11 list (clang-tidy bugprone/performance checks plus
+  a manual pass). Fixed:
+  - `[[nodiscard]]` on `OrderBook::add_resting`, `reduce` and `replace`: a `ReplayResult` can no
+    longer be dropped silently. 32 test call sites that ignored it now assert `Ok`; 3 that
+    deliberately accept any result say so with `(void)`.
+  - `ReplayEngine` kept raw pointers to the caller's message header and problem listener after
+    `apply()` returned (never read, but dangling). A scope guard now clears them on every exit.
+  - Scenario tests built prices from `double` literals; replaced with an integer
+    dollars-and-cents helper, so no price in the code base passes through floating point.
+  - `snapshot_csv_row` built each row from ~40 temporary strings; it now appends into one
+    reserved buffer (clang-tidy performance-inefficient-string-concatenation).
+- Checked, no change needed: RAII for every resource (`GzipFileSource`, `FILE*` via
+  `unique_ptr`, books via `unique_ptr`); no stock identifiers in library or app code (test
+  fixtures and the recorded-value test only); `double` only for timing; streaming input; replay
+  never calls `match()`; no threads; output does not depend on hash iteration order
+  (`suggest()` sorts; books are visited in locate order). Backward compatibility: existing
+  `OrderBook` and `replay()` signatures unchanged; `--snapshot-csv` still accepted; the snapshot
+  CSV layout changed in step 7 (documented); `StockFilter` gained `problem_count()`, which only
+  affects implementations outside this repo (there are none).

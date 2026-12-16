@@ -66,12 +66,12 @@ class OrderBook {
     // Passive insertion (an order was added): appends the order to the back of its price level
     // without matching. The book may end up locked or crossed; the caller reports that. Rejects:
     // InvalidPrice, ZeroQuantity, DuplicateId.
-    ReplayResult add_resting(OrderId id, Side side, Price price, Quantity quantity);
+    [[nodiscard]] ReplayResult add_resting(OrderId id, Side side, Price price, Quantity quantity);
 
     // Removes `quantity` shares from a resting order (an execution or a partial cancel).
     // The order keeps its FIFO position. At zero the order, and its level if now empty, is
     // removed (Removed). Rejects: ZeroQuantity, UnknownId, QuantityTooLarge.
-    ReplayResult reduce(OrderId id, Quantity quantity);
+    [[nodiscard]] ReplayResult reduce(OrderId id, Quantity quantity);
 
     // Cancel-replace: the order `old_id` is re-keyed to `new_id` and given a new price
     // and quantity on the same side. It moves to the back of its (new) level and so loses time
@@ -79,7 +79,7 @@ class OrderBook {
     // allocation happens unless the new price opens a new level.
     // Rejects: InvalidPrice, ZeroQuantity, UnknownId, DuplicateId (new_id already resting and
     // different from old_id).
-    ReplayResult replace(OrderId old_id, OrderId new_id, Price new_price, Quantity new_quantity);
+    [[nodiscard]] ReplayResult replace(OrderId old_id, OrderId new_id, Price new_price, Quantity new_quantity);
 
     // Full deletion is cancel(id) above: one operation, not two names for it.
 

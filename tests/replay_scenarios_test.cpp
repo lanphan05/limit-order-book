@@ -21,9 +21,9 @@ namespace {
 
 constexpr std::uint16_t kLocate = 21;
 
-// $ to ITCH Price(4) / book ticks: $150.02 -> 1'500'200.
-constexpr std::uint32_t usd(double dollars) {
-    return static_cast<std::uint32_t>(dollars * 10'000 + 0.5);
+// Dollars and cents to ITCH Price(4) / book ticks, in integers: px(150, 2) = $150.02 = 1'500'200.
+constexpr std::uint32_t px(std::uint32_t dollars, std::uint32_t cents) {
+    return dollars * 10'000 + cents * 100;
 }
 
 struct Level {
@@ -66,10 +66,10 @@ void replay_scenario(SingleStockFilter& sink, std::vector<Msg> msgs, bool expect
 //   U: Replace #100 with #102, 50 shares at $150.02
 TEST(Scenario, BriefExample) {
     SingleStockFilter sink("TEST");
-    replay_scenario(sink, {add_order(kLocate, 100, 'B', 100, "TEST", usd(150.00), 10),
-                           add_order(kLocate, 101, 'S', 200, "TEST", usd(150.05), 11),
+    replay_scenario(sink, {add_order(kLocate, 100, 'B', 100, "TEST", px(150, 0), 10),
+                           add_order(kLocate, 101, 'S', 200, "TEST", px(150, 5), 11),
                            executed(kLocate, 100, 30, 12), cancel(kLocate, 101, 20, 13),
-                           replace(kLocate, 100, 102, 50, usd(150.02), 14)});
+                           replace(kLocate, 100, 102, 50, px(150, 2), 14)});
     const OrderBook& book = sink.book();
 
     EXPECT_EQ(book.best_bid(), 1'500'200);  // $150.02
@@ -109,16 +109,16 @@ TEST(Scenario, SameLevelExecutionsCancelsAndLevelRemoval) {
     SingleStockFilter sink("TEST");
     std::vector<Execution> execs;
     sink.execution_listener = [&](const Execution& e) { execs.push_back(e); };
-    replay_scenario(sink, {add_order(kLocate, 1, 'B', 100, "TEST", usd(10.00), 10),
-                           add_order(kLocate, 2, 'B', 200, "TEST", usd(10.00), 11),
-                           add_order(kLocate, 3, 'B', 300, "TEST", usd(10.00), 12),
-                           add_order(kLocate, 4, 'B', 400, "TEST", usd(9.99), 13),
-                           add_order(kLocate, 5, 'S', 500, "TEST", usd(10.01), 14),
-                           add_order(kLocate, 6, 'S', 600, "TEST", usd(10.02), 15),
+    replay_scenario(sink, {add_order(kLocate, 1, 'B', 100, "TEST", px(10, 0), 10),
+                           add_order(kLocate, 2, 'B', 200, "TEST", px(10, 0), 11),
+                           add_order(kLocate, 3, 'B', 300, "TEST", px(10, 0), 12),
+                           add_order(kLocate, 4, 'B', 400, "TEST", px(9, 99), 13),
+                           add_order(kLocate, 5, 'S', 500, "TEST", px(10, 1), 14),
+                           add_order(kLocate, 6, 'S', 600, "TEST", px(10, 2), 15),
                            executed(kLocate, 1, 100, 16), executed(kLocate, 2, 50, 17),
                            cancel(kLocate, 3, 300, 18), del(kLocate, 4, 19),
-                           executed_with_price(kLocate, 5, 100, 'Y', usd(10.03), 20),
-                           add_order_mpid(kLocate, 7, 'S', 250, "TEST", usd(10.02), "MPID", 21)});
+                           executed_with_price(kLocate, 5, 100, 'Y', px(10, 3), 20),
+                           add_order_mpid(kLocate, 7, 'S', 250, "TEST", px(10, 2), "MPID", 21)});
     const OrderBook& book = sink.book();
     EXPECT_EQ(levels(book, Side::Buy), (std::vector<Level>{{100'000, 150, 1}}));
     EXPECT_EQ(levels(book, Side::Sell), (std::vector<Level>{{100'100, 400, 1}, {100'200, 850, 2}}));
@@ -139,11 +139,11 @@ TEST(Scenario, SameLevelExecutionsCancelsAndLevelRemoval) {
 // is observed through a live market order on the replayed book, which fills in FIFO order.
 TEST(Scenario, ReplacementsLosePriorityAtTheSameOrADifferentPrice) {
     SingleStockFilter sink("TEST");
-    replay_scenario(sink, {add_order(kLocate, 1, 'S', 100, "TEST", usd(20.00), 10),
-                           add_order(kLocate, 2, 'S', 100, "TEST", usd(20.00), 11),
-                           add_order(kLocate, 3, 'S', 100, "TEST", usd(20.01), 12),
-                           replace(kLocate, 1, 11, 100, usd(20.00), 13),    // same price
-                           replace(kLocate, 3, 13, 300, usd(19.99), 14)});  // new price
+    replay_scenario(sink, {add_order(kLocate, 1, 'S', 100, "TEST", px(20, 0), 10),
+                           add_order(kLocate, 2, 'S', 100, "TEST", px(20, 0), 11),
+                           add_order(kLocate, 3, 'S', 100, "TEST", px(20, 1), 12),
+                           replace(kLocate, 1, 11, 100, px(20, 0), 13),     // same price
+                           replace(kLocate, 3, 13, 300, px(19, 99), 14)});  // new price
     OrderBook book = sink.book();  // a copy: live matching must not touch the replay state
     EXPECT_EQ(levels(book, Side::Sell), (std::vector<Level>{{199'900, 300, 1}, {200'000, 200, 2}}));
     const auto trades = book.add_market(999, Side::Buy, 450);
@@ -158,13 +158,13 @@ TEST(Scenario, ReplacementsLosePriorityAtTheSameOrADifferentPrice) {
 TEST(Scenario, BadMessagesLeaveAKnownBookUnchanged) {
     SingleStockFilter sink("TEST");
     replay_scenario(sink,
-                    {add_order(kLocate, 1, 'B', 100, "TEST", usd(5.00), 10),
-                     add_order(kLocate, 1, 'B', 999, "TEST", usd(5.10), 11),  // duplicate ref
+                    {add_order(kLocate, 1, 'B', 100, "TEST", px(5, 0), 10),
+                     add_order(kLocate, 1, 'B', 999, "TEST", px(5, 10), 11),  // duplicate ref
                      executed(kLocate, 1, 101, 12),                           // more than remain
                      cancel(kLocate, 1, 0, 13),                               // zero shares
                      del(kLocate, 42, 14),                                    // unknown ref
-                     replace(kLocate, 43, 44, 10, usd(5.00), 15),             // unknown original
-                     add_order(kLocate, 2, 'S', 0, "TEST", usd(5.20), 16),    // zero shares
+                     replace(kLocate, 43, 44, 10, px(5, 0), 15),              // unknown original
+                     add_order(kLocate, 2, 'S', 0, "TEST", px(5, 20), 16),    // zero shares
                      add_order(kLocate, 3, 'S', 10, "TEST", 0, 17)},          // zero price
                     /*expect_clean=*/false);
     const ReplayStats& s = sink.stats();
@@ -184,14 +184,14 @@ TEST(Scenario, MarketPhaseAndTradingStateAreTakenFromTheFeed) {
     SingleStockFilter sink("TEST");
     Msg halt = Msg().header('H', kLocate, 30).alpha("TEST", 8).ch('H').ch(' ').alpha("T1", 4);
     Msg resume = Msg().header('H', kLocate, 32).alpha("TEST", 8).ch('T').ch(' ').alpha("", 4);
-    replay_scenario(sink, {add_order(kLocate, 1, 'B', 100, "TEST", usd(10.05), 10),
-                           add_order(kLocate, 2, 'S', 100, "TEST", usd(10.00), 11),  // crossed
-                           system_event('Q', 20),                                    // 09:30
+    replay_scenario(sink, {add_order(kLocate, 1, 'B', 100, "TEST", px(10, 5), 10),
+                           add_order(kLocate, 2, 'S', 100, "TEST", px(10, 0), 11),  // crossed
+                           system_event('Q', 20),                                   // 09:30
                            del(kLocate, 2, 21),
-                           add_order(kLocate, 3, 'S', 100, "TEST", usd(10.05), 22),  // locked
+                           add_order(kLocate, 3, 'S', 100, "TEST", px(10, 5), 22),  // locked
                            del(kLocate, 3, 23), halt, executed(kLocate, 1, 10, 31), resume,
                            executed(kLocate, 1, 10, 33), system_event('M', 40),
-                           add_order(kLocate, 4, 'S', 100, "TEST", usd(10.01), 41)});  // crossed
+                           add_order(kLocate, 4, 'S', 100, "TEST", px(10, 1), 41)});  // crossed
     const ReplayStats& s = sink.stats();
     const auto pre = static_cast<std::size_t>(MarketPhase::PreMarket);
     const auto reg = static_cast<std::size_t>(MarketPhase::RegularHours);

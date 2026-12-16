@@ -62,39 +62,67 @@ std::string snapshot_csv_header(std::size_t levels) {
         "trading_date,snapshot_time,snapshot_time_ns,kind,symbol,stock_locate,last_update_time,"
         "last_update_ns,best_bid,best_ask,spread,orders,bid_orders,ask_orders,bid_levels,"
         "ask_levels,total_bid_shares,total_ask_shares";
-    for (const char* side : {"bid", "ask"}) {
+    for (const std::string_view side : {"bid", "ask"}) {
         for (std::size_t i = 1; i <= levels; ++i) {
-            const std::string n = std::to_string(i);
-            h += std::string(",") + side + "_price_" + n + "," + side + "_shares_" + n + "," +
-                 side + "_orders_" + n;
+            for (const std::string_view field : {"_price_", "_shares_", "_orders_"}) {
+                h += ',';
+                h += side;
+                h += field;
+                h += std::to_string(i);
+            }
         }
     }
-    return h + "\n";
+    h += '\n';
+    return h;
 }
 
 std::string snapshot_csv_row(const BookSnapshot& s, std::size_t levels) {
-    auto price = [](const std::optional<Price>& p) { return p ? format_price(*p) : std::string(); };
-    std::string row =
-        s.trading_date + "," + format_time_of_day(s.time_ns) + "," + std::to_string(s.time_ns) +
-        "," + (s.timed ? "time" : "every") + "," + s.symbol + "," + std::to_string(s.stock_locate) +
-        "," + (s.last_update_ns != 0 ? format_time_of_day(s.last_update_ns) : "") + "," +
-        std::to_string(s.last_update_ns) + "," + price(s.best_bid) + "," + price(s.best_ask) + "," +
-        price(s.spread()) + "," + std::to_string(s.orders) + "," +
-        std::to_string(s.bid_total.orders) + "," + std::to_string(s.ask_total.orders) + "," +
-        std::to_string(s.bid_total.levels) + "," + std::to_string(s.ask_total.levels) + "," +
-        std::to_string(s.bid_total.quantity) + "," + std::to_string(s.ask_total.quantity);
+    // Appended field by field into one string: no temporaries per field.
+    std::string row;
+    row.reserve(256 + levels * 64);
+    bool first = true;
+    auto field = [&](std::string_view v) {
+        if (!first) row += ',';
+        first = false;
+        row += v;
+    };
+    auto number = [&](std::uint64_t v) { field(std::to_string(v)); };
+    auto price = [&](const std::optional<Price>& p) { field(p ? format_price(*p) : ""); };
+
+    field(s.trading_date);
+    field(format_time_of_day(s.time_ns));
+    number(s.time_ns);
+    field(s.timed ? "time" : "every");
+    field(s.symbol);
+    number(s.stock_locate);
+    field(s.last_update_ns != 0 ? format_time_of_day(s.last_update_ns) : "");
+    number(s.last_update_ns);
+    price(s.best_bid);
+    price(s.best_ask);
+    price(s.spread());
+    number(s.orders);
+    number(s.bid_total.orders);
+    number(s.ask_total.orders);
+    number(s.bid_total.levels);
+    number(s.ask_total.levels);
+    number(s.bid_total.quantity);
+    number(s.ask_total.quantity);
     for (const auto* side : {&s.bids, &s.asks}) {
         for (std::size_t i = 0; i < levels; ++i) {
             if (i < side->size()) {
                 const auto& l = (*side)[i];
-                row += "," + format_price(l.price) + "," + std::to_string(l.quantity) + "," +
-                       std::to_string(l.orders);
+                price(l.price);
+                number(l.quantity);
+                number(l.orders);
             } else {
-                row += ",,,";
+                field("");
+                field("");
+                field("");
             }
         }
     }
-    return row + "\n";
+    row += '\n';
+    return row;
 }
 
 std::optional<std::string> trading_date_from_path(std::string_view path) {

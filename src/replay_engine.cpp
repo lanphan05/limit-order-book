@@ -44,6 +44,14 @@ void ReplayEngine::apply(const Message& msg, MarketPhase phase,
     if (h == nullptr) return;
     current_ = h;
     problems_ = problems;
+    // Both point at the caller's objects: never keep them past this call.
+    struct ClearOnExit {
+        ReplayEngine* engine;
+        ~ClearOnExit() {
+            engine->current_ = nullptr;
+            engine->problems_ = nullptr;
+        }
+    } clear_on_exit{this};
     last_update_ns_ = h->timestamp_ns;
     changed_ = false;
     ++stats_.messages[static_cast<unsigned char>(h->type)];

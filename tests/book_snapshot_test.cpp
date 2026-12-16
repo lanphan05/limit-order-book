@@ -41,10 +41,10 @@ std::vector<std::string> split(std::string line) {
 // Bids 100 @ 10.00 (2 orders: 60 + 40) and 50 @ 9.99; asks 70 @ 10.02.
 OrderBook sample_book() {
     OrderBook b;
-    b.add_resting(1, Side::Buy, 100'000, 60);
-    b.add_resting(2, Side::Buy, 100'000, 40);
-    b.add_resting(3, Side::Buy, 99'900, 50);
-    b.add_resting(4, Side::Sell, 100'200, 70);
+    EXPECT_EQ(b.add_resting(1, Side::Buy, 100'000, 60), OrderBook::ReplayResult::Ok);
+    EXPECT_EQ(b.add_resting(2, Side::Buy, 100'000, 40), OrderBook::ReplayResult::Ok);
+    EXPECT_EQ(b.add_resting(3, Side::Buy, 99'900, 50), OrderBook::ReplayResult::Ok);
+    EXPECT_EQ(b.add_resting(4, Side::Sell, 100'200, 70), OrderBook::ReplayResult::Ok);
     return b;
 }
 
@@ -145,7 +145,7 @@ TEST(BookSnapshot, TradingDateComesFromTheNasdaqFileName) {
     EXPECT_FALSE(trading_date_from_path("02292019.NASDAQ_ITCH50.gz"));  // not a leap year
     EXPECT_FALSE(trading_date_from_path("13012019.NASDAQ_ITCH50.gz"));  // month 13
     EXPECT_FALSE(trading_date_from_path("sample.itch"));
-    EXPECT_FALSE(trading_date_from_path("123020190.gz"));  // 9 digits: not MMDDYYYY
+    EXPECT_FALSE(trading_date_from_path("123020190.gz"));      // 9 digits: not MMDDYYYY
     EXPECT_FALSE(trading_date_from_path("12302019/data.gz"));  // date in a directory name only
     EXPECT_EQ(parse_trading_date("2019-12-30"), "2019-12-30");
     EXPECT_FALSE(parse_trading_date("2019-13-01"));
@@ -159,7 +159,8 @@ TEST(BookSnapshot, TimesAcceptAmPm) {
     EXPECT_EQ(parse_time_of_day("04:00 PM"), 16 * kHour);
     EXPECT_EQ(parse_time_of_day("4:00pm"), 16 * kHour);
     EXPECT_EQ(parse_time_of_day("12:30 AM"), 30 * 60 * kSec);
-    EXPECT_EQ(parse_time_of_day("11:59:59.5 PM"), 23 * kHour + 59 * 60 * kSec + 59 * kSec + kSec / 2);
+    EXPECT_EQ(parse_time_of_day("11:59:59.5 PM"),
+              23 * kHour + 59 * 60 * kSec + 59 * kSec + kSec / 2);
     EXPECT_FALSE(parse_time_of_day("13:00 PM"));
     EXPECT_FALSE(parse_time_of_day("00:30 AM"));
     EXPECT_FALSE(parse_time_of_day("PM"));
