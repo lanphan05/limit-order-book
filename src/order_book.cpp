@@ -218,6 +218,23 @@ std::vector<OrderBook::LevelSummary> OrderBook::depth(Side side, std::size_t lev
     return out;
 }
 
+OrderBook::SideSummary OrderBook::side_summary(Side side) const {
+    SideSummary sum;
+    auto collect = [&](const auto& book) {
+        sum.levels = book.size();
+        for (const auto& [price, level] : book) {
+            sum.orders += level.size();
+            for (const Order& o : level) sum.quantity += o.quantity;
+        }
+    };
+    if (side == Side::Buy) {
+        collect(bids_);
+    } else {
+        collect(asks_);
+    }
+    return sum;
+}
+
 bool OrderBook::check_invariants(std::string* error) const {
     auto fail = [error](std::string msg) {
         if (error != nullptr) *error = std::move(msg);

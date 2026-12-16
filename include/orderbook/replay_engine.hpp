@@ -103,6 +103,15 @@ struct ReplayStats {
     std::uint64_t deleted_orders = 0;    // D
     std::uint64_t replaced_orders = 0;   // U
     std::uint64_t orders_removed_by_execution_or_cancel = 0;  // E/C/X that emptied an order
+    std::uint64_t executions = 0;       // E/C messages that executed shares of a resting order
+    std::uint64_t partial_cancels = 0;  // X messages that removed shares
+
+    // Messages that changed the book (a successful A/F/E/C/X/D/U). The stock's other messages
+    // (H, trades, NOII, ...) and rejected ones (problems) leave it unchanged.
+    std::uint64_t book_modifications = 0;
+    // Most orders resting at once, and the timestamp of the message that first reached it.
+    std::size_t peak_orders = 0;
+    std::uint64_t peak_orders_ns = 0;
 
     // Problems. Each should be 0 on a clean, complete file.
     std::uint64_t unknown_ref = 0;     // E/C/X/D/U for a ref that is not resting
@@ -161,6 +170,8 @@ class ReplayEngine {
     // Latest Stock Trading Action state: 'T' trading, 'H' halted, 'P' paused, 'Q' quotation
     // only; 0 before the first H message.
     char trading_state() const { return trading_state_; }
+    // Timestamp of the last message applied to this stock (0 before the first).
+    std::uint64_t last_update_ns() const { return last_update_ns_; }
     void count_pending_applied() { ++stats_.applied_from_pending; }
 
   private:
@@ -183,6 +194,8 @@ class ReplayEngine {
     OrderBook book_;
     ReplayStats stats_;
     char trading_state_ = 0;
+    std::uint64_t last_update_ns_ = 0;
+    bool changed_ = false;  // set by the handlers when the current message changed the book
     // Set for the duration of apply(): the message being applied and the problem listener.
     const Header* current_ = nullptr;
     const std::function<void(const BookProblem&)>* problems_ = nullptr;

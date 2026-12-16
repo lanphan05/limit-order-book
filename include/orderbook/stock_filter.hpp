@@ -152,12 +152,17 @@ class SingleStockFilter final : public StockFilter {
     std::uint64_t invalid_directory_symbols() const { return feed_.invalid_symbols(); }
     // Messages for other stocks that were skipped.
     std::uint64_t other_stock_messages() const { return other_stock_messages_; }
+    // Market-wide messages: Stock Directory ('R') and every message with stock locate 0
+    // (System Event, MWCB, IPO ...). Processed by the feed state, never by a book.
+    std::uint64_t market_wide_messages() const { return market_wide_; }
     // Before-resolution buffer: messages held for locates with no directory entry yet.
     const PendingMessages& pending() const { return pending_; }
     // Held messages that turned out to belong to other stocks (dropped at resolution).
     std::uint64_t pending_discarded() const { return pending_discarded_; }
     // Latest trading state of the ticker (see ReplayEngine::trading_state).
     char trading_state() const { return book_.trading_state(); }
+    // The ticker's engine (symbol, locate, last update time, book and stats).
+    const ReplayEngine& engine() const { return book_; }
 
   private:
     FeedState feed_;
@@ -166,6 +171,7 @@ class SingleStockFilter final : public StockFilter {
     PendingMessages pending_;
     std::uint64_t other_stock_messages_ = 0;
     std::uint64_t pending_discarded_ = 0;
+    std::uint64_t market_wide_ = 0;
 };
 
 // Replays EVERY stock, each into its own independent book, keyed by stock locate. A book is
@@ -203,6 +209,12 @@ class AllStocksFilter final : public StockFilter {
     // Stock messages whose locate had no Stock Directory entry when they arrived. They are held
     // (see pending()) and applied if the entry arrives later.
     std::uint64_t unregistered_locate_messages() const { return unregistered_; }
+    // Market-wide messages (see SingleStockFilter::market_wide_messages).
+    std::uint64_t market_wide_messages() const { return market_wide_; }
+    // Orders resting over all books now, and the most at once (with the time it was reached).
+    std::size_t live_orders() const { return live_orders_; }
+    std::size_t peak_live_orders() const { return peak_live_orders_; }
+    std::uint64_t peak_live_orders_ns() const { return peak_live_orders_ns_; }
     const PendingMessages& pending() const { return pending_; }
     // Directory entries rejected because their symbol or locate was already mapped elsewhere.
     std::uint64_t duplicate_locate_entries() const {
@@ -217,6 +229,10 @@ class AllStocksFilter final : public StockFilter {
     std::size_t symbol_count_ = 0;
     std::uint64_t unregistered_ = 0;
     std::uint64_t problems_ = 0;
+    std::uint64_t market_wide_ = 0;
+    std::size_t live_orders_ = 0;
+    std::size_t peak_live_orders_ = 0;
+    std::uint64_t peak_live_orders_ns_ = 0;
     PendingMessages pending_;
     void apply(ReplayEngine& book, const Message& msg, MarketPhase phase);
 };

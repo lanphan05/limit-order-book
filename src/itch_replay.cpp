@@ -7,6 +7,22 @@
 namespace ob::itch {
 
 std::optional<std::uint64_t> parse_time_of_day(std::string_view t) {
+    // 12-hour form: "4:00 PM", "09:30AM", "12:00 pm".
+    if (t.size() > 2) {
+        const char a = static_cast<char>(t[t.size() - 2] | 0x20);
+        const char m = static_cast<char>(t[t.size() - 1] | 0x20);
+        if ((a == 'a' || a == 'p') && m == 'm') {
+            std::string_view clock = t.substr(0, t.size() - 2);
+            if (!clock.empty() && clock.back() == ' ') clock.remove_suffix(1);
+            const auto ns = parse_time_of_day(clock);
+            constexpr std::uint64_t kHour = 3'600'000'000'000;
+            if (!ns || *ns < kHour || *ns >= 13 * kHour) return std::nullopt;  // 1:00 to 12:59
+            const std::uint64_t hour = *ns / kHour;
+            const std::uint64_t rest = *ns % kHour;
+            const std::uint64_t h24 = (hour % 12) + (a == 'p' ? 12 : 0);
+            return h24 * kHour + rest;
+        }
+    }
     // Reads exactly two digits at t[pos].
     auto two = [&](std::size_t pos) -> std::optional<std::uint64_t> {
         if (pos + 2 > t.size() || t[pos] < '0' || t[pos] > '9' || t[pos + 1] < '0' ||

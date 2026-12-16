@@ -44,6 +44,16 @@ void ReplayEngine::apply(const Message& msg, MarketPhase phase,
     if (h == nullptr) return;
     current_ = h;
     problems_ = problems;
+    // Both point at the caller's objects: never keep them past this call.
+    struct ClearOnExit {
+        ReplayEngine* engine;
+        ~ClearOnExit() {
+            engine->current_ = nullptr;
+            engine->problems_ = nullptr;
+        }
+    } clear_on_exit{this};
+    last_update_ns_ = h->timestamp_ns;
+    changed_ = false;
     ++stats_.messages[static_cast<unsigned char>(h->type)];
 
     if (const auto* a = std::get_if<AddOrder>(&msg)) {
@@ -65,6 +75,13 @@ void ReplayEngine::apply(const Message& msg, MarketPhase phase,
         return;  // market state only: the book itself is unchanged
     } else {
         return;  // trades, NOII, etc. for this stock: counted, the book is unchanged
+    }
+    if (changed_) {
+        ++stats_.book_modifications;
+        if (book_.order_count() > stats_.peak_orders) {
+            stats_.peak_orders = book_.order_count();
+            stats_.peak_orders_ns = h->timestamp_ns;
+        }
     }
     check_top_of_book(h->timestamp_ns, phase);
 }
@@ -128,6 +145,7 @@ void ReplayEngine::on_add(const AddOrder& a) {
     }
     switch (book_.add_resting(a.order_ref, a.side, to_ticks(a.price), a.shares)) {
         case Result::Ok:
+            changed_ = true;
             ++stats_.added_orders;
             stats_.added_shares += a.shares;
             break;
@@ -143,8 +161,10 @@ void ReplayEngine::on_add(const AddOrder& a) {
 bool ReplayEngine::reduce(std::uint64_t ref, Quantity shares) {
     switch (book_.reduce(ref, shares)) {
         case Result::Ok:
+            changed_ = true;
             return true;
         case Result::Removed:
+            changed_ = true;
             ++stats_.orders_removed_by_execution_or_cancel;
             return true;
         case Result::UnknownId:
@@ -171,6 +191,7 @@ void ReplayEngine::on_execution(const Header& h, std::uint64_t ref, Quantity sha
     const Side side = resting != nullptr ? resting->side : Side::Buy;
     const Price resting_price = resting != nullptr ? resting->price : 0;
     if (!reduce(ref, shares)) return;
+    ++stats_.executions;
     if (trading_state_ == 'H' || trading_state_ == 'P') ++stats_.executions_while_halted;
 
     Execution ex;
@@ -196,11 +217,15 @@ void ReplayEngine::on_execution(const Header& h, std::uint64_t ref, Quantity sha
 }
 
 void ReplayEngine::on_cancel(const OrderCancel& x) {
-    if (reduce(x.order_ref, x.cancelled_shares)) stats_.cancelled_shares += x.cancelled_shares;
+    if (reduce(x.order_ref, x.cancelled_shares)) {
+        ++stats_.partial_cancels;
+        stats_.cancelled_shares += x.cancelled_shares;
+    }
 }
 
 void ReplayEngine::on_delete(const OrderDelete& d) {
     if (book_.cancel(d.order_ref)) {
+        changed_ = true;
         ++stats_.deleted_orders;
     } else {
         note(ReplayProblem::UnknownRef, d.order_ref);
@@ -212,6 +237,7 @@ void ReplayEngine::on_replace(const OrderReplace& u) {
     // replacement inherits both. It takes the new ref, price and shares, and new time priority.
     switch (book_.replace(u.original_order_ref, u.new_order_ref, to_ticks(u.price), u.shares)) {
         case Result::Ok:
+            changed_ = true;
             ++stats_.replaced_orders;
             break;
         case Result::UnknownId:
