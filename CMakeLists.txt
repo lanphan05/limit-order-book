@@ -36,6 +36,10 @@ target_link_libraries(itch_replay PUBLIC itch orderbook)
 add_executable(ob_itch_replay apps/itch_replay.cpp)
 target_link_libraries(ob_itch_replay PRIVATE itch_replay)
 
+# Symbol -> stock locate listing for one trading day's file.
+add_executable(ob_itch_directory apps/itch_directory.cpp)
+target_link_libraries(ob_itch_directory PRIVATE itch_replay)
+
 add_executable(ob_itch_stats apps/itch_stats.cpp)
 target_link_libraries(ob_itch_stats PRIVATE itch)
 

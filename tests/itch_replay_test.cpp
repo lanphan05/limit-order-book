@@ -411,3 +411,23 @@ TEST(MultiReplay, MessagesForAnUnregisteredLocateAreCountedAndSkipped) {
     EXPECT_EQ(m.find(kAapl)->symbol(), "AAPL");
     EXPECT_EQ(m.find(kAapl)->book().order_count(), 1u);
 }
+
+TEST(Ticker, StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded) {
+    // Locate 5,291 = 0x14AB needs both bytes; a 1-byte read would give 0x14 or 0xAB.
+    const Msg m = stock_directory(5291, "MSFT");
+    ASSERT_EQ(m.bytes.size(), 39u);
+    EXPECT_EQ(m.bytes[1], 0x14);  // offset 1: stock locate, most significant byte first
+    EXPECT_EQ(m.bytes[2], 0xAB);
+    EXPECT_EQ(std::string(m.bytes.begin() + 11, m.bytes.begin() + 19), "MSFT    ");  // offset 11
+
+    Message decoded;
+    ASSERT_EQ(decode(Bytes(m.bytes.data(), m.bytes.size()), decoded).status, DecodeStatus::Ok);
+    const auto* d = std::get_if<StockDirectory>(&decoded);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(d->header.stock_locate, 5291u);
+    EXPECT_EQ(trim_symbol(d->stock), "MSFT");
+
+    Replayer r("MSFT");
+    r.on_message(decoded);
+    EXPECT_EQ(r.locate(), 5291u);
+}
