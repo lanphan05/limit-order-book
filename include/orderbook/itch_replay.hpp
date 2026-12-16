@@ -11,9 +11,9 @@
 //   C     Order Executed With Price   reduce: execution at a different price (kept separately)
 //   X     Order Cancel                reduce: partial cancel
 //   D     Order Delete                cancel: remove the whole remaining order
-//   U     Order Replace               find + cancel the original, add_resting a new order with
-//                                     the new ref, price and shares on the original's side;
-//                                     the new order joins the back of its level (new priority)
+//   U     Order Replace               replace: re-key the original to the new ref with the new
+//                                     price and shares on the original's side; it joins the
+//                                     back of its level (new time priority)
 //
 // The ITCH order reference number is the book's OrderId. Prices stay integer: one book tick is
 // one unit of ITCH Price(4), i.e. $0.0001. Nothing here matches orders: ITCH reports events that
