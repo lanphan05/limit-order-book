@@ -1,6 +1,7 @@
 #include "orderbook/order_book.hpp"
 
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -532,13 +533,15 @@ TEST(OrderBookEdge, ModifyAcrossLevelsDoesNotTouchOwnSide) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Replay API: add_resting, reduce, find, depth, check_invariants
+// Replay API: add_resting, reduce, replace, find, depth, check_invariants
 // ---------------------------------------------------------------------------------------------
+
+using R = OrderBook::ReplayResult;
 
 TEST(OrderBookReplay, AddRestingNeverMatchesEvenWhenCrossed) {
     OrderBook book;
-    ASSERT_TRUE(book.add_resting(1, Side::Sell, 100, 10));
-    ASSERT_TRUE(book.add_resting(2, Side::Buy, 101, 5));  // would cross with add_limit
+    ASSERT_EQ(book.add_resting(1, Side::Sell, 100, 10), R::Ok);
+    ASSERT_EQ(book.add_resting(2, Side::Buy, 101, 5), R::Ok);  // add_limit would trade here
     EXPECT_EQ(book.order_count(), 2u);
     EXPECT_EQ(book.best_bid(), 101);
     EXPECT_EQ(book.best_ask(), 100);
@@ -546,21 +549,36 @@ TEST(OrderBookReplay, AddRestingNeverMatchesEvenWhenCrossed) {
     EXPECT_TRUE(book.check_invariants());
 }
 
-TEST(OrderBookReplay, AddRestingRejectsDuplicateAndInvalidOrders) {
+TEST(OrderBookReplay, AddRestingRejectsDuplicateAndInvalidOrdersExplicitly) {
     OrderBook book;
-    ASSERT_TRUE(book.add_resting(1, Side::Buy, 100, 10));
-    EXPECT_FALSE(book.add_resting(1, Side::Sell, 105, 3));  // duplicate id
-    EXPECT_FALSE(book.add_resting(2, Side::Buy, 0, 10));    // price <= 0
-    EXPECT_FALSE(book.add_resting(3, Side::Buy, 100, 0));   // zero quantity
+    ASSERT_EQ(book.add_resting(1, Side::Buy, 100, 10), R::Ok);
+    EXPECT_EQ(book.add_resting(1, Side::Sell, 105, 3), R::DuplicateId);
+    EXPECT_EQ(book.add_resting(2, Side::Buy, 0, 10), R::InvalidPrice);
+    EXPECT_EQ(book.add_resting(3, Side::Buy, -5, 10), R::InvalidPrice);
+    EXPECT_EQ(book.add_resting(4, Side::Buy, 100, 0), R::ZeroQuantity);
     EXPECT_EQ(book.order_count(), 1u);
     EXPECT_EQ(book.volume_at(Side::Buy, 100), 10u);
+    EXPECT_EQ(book.find(1)->side, Side::Buy);  // the duplicate did not overwrite it
+    EXPECT_TRUE(book.check_invariants());
+}
+
+TEST(OrderBookReplay, AddRestingKeepsFifoWithinALevel) {
+    OrderBook book;
+    book.add_resting(1, Side::Sell, 100, 5);
+    book.add_resting(2, Side::Sell, 100, 5);
+    book.add_resting(3, Side::Sell, 100, 5);
+    const auto trades = book.add_limit(9, Side::Buy, 100, 15);
+    ASSERT_EQ(trades.size(), 3u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[1].maker_id, 2u);
+    EXPECT_EQ(trades[2].maker_id, 3u);
 }
 
 TEST(OrderBookReplay, ReduceKeepsTimePriority) {
     OrderBook book;
     book.add_resting(1, Side::Sell, 100, 10);
     book.add_resting(2, Side::Sell, 100, 10);
-    EXPECT_EQ(book.reduce(1, 4), OrderBook::ReduceResult::Reduced);
+    EXPECT_EQ(book.reduce(1, 4), R::Ok);
     EXPECT_EQ(book.find(1)->quantity, 6u);
     // Order 1 is still first in the queue: a taker for 6 fills only order 1.
     const auto trades = book.add_limit(3, Side::Buy, 100, 6);
@@ -574,32 +592,91 @@ TEST(OrderBookReplay, ReduceToZeroRemovesOrderAndEmptyLevel) {
     OrderBook book;
     book.add_resting(1, Side::Buy, 100, 10);
     book.add_resting(2, Side::Buy, 99, 5);
-    EXPECT_EQ(book.reduce(1, 10), OrderBook::ReduceResult::Removed);
+    EXPECT_EQ(book.reduce(1, 10), R::Removed);
     EXPECT_FALSE(book.contains(1));
-    EXPECT_EQ(book.best_bid(), 99);
-    EXPECT_EQ(book.volume_at(Side::Buy, 100), 0u);
+    EXPECT_EQ(book.best_bid(), 99);  // level 100 is gone, not left empty
+    EXPECT_EQ(book.depth(Side::Buy, 10).size(), 1u);
     EXPECT_TRUE(book.check_invariants());
 }
 
-TEST(OrderBookReplay, ReduceRejectsUnknownTooLargeAndZero) {
+TEST(OrderBookReplay, ReduceRejectsUnknownTooLargeAndZeroExplicitly) {
     OrderBook book;
     book.add_resting(1, Side::Buy, 100, 10);
-    EXPECT_EQ(book.reduce(42, 1), OrderBook::ReduceResult::UnknownId);
-    EXPECT_EQ(book.reduce(1, 11), OrderBook::ReduceResult::TooLarge);
-    EXPECT_EQ(book.reduce(1, 0), OrderBook::ReduceResult::ZeroQuantity);
+    EXPECT_EQ(book.reduce(42, 1), R::UnknownId);
+    EXPECT_EQ(book.reduce(1, 11), R::QuantityTooLarge);
+    EXPECT_EQ(book.reduce(1, 0), R::ZeroQuantity);
     EXPECT_EQ(book.find(1)->quantity, 10u);  // unchanged
 }
 
-TEST(OrderBookReplay, FindReturnsSidePriceAndRemainingQuantity) {
+TEST(OrderBookReplay, ReplaceRekeysMovesAndLosesPriority) {
+    OrderBook book;
+    book.add_resting(1, Side::Buy, 100, 10);
+    book.add_resting(2, Side::Buy, 101, 10);
+    ASSERT_EQ(book.replace(2, 20, 100, 7), R::Ok);  // move to level 100, behind order 1
+    EXPECT_FALSE(book.contains(2));
+    const ob::Order* o = book.find(20);
+    ASSERT_NE(o, nullptr);
+    EXPECT_EQ(o->id, 20u);
+    EXPECT_EQ(o->side, Side::Buy);  // side is inherited
+    EXPECT_EQ(o->price, 100);
+    EXPECT_EQ(o->quantity, 7u);
+    EXPECT_EQ(book.best_bid(), 100);  // level 101 emptied and was removed
+    EXPECT_EQ(book.volume_at(Side::Buy, 100), 17u);
+    EXPECT_TRUE(book.check_invariants());
+
+    const auto trades = book.add_limit(9, Side::Sell, 100, 17);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[1].maker_id, 20u);
+}
+
+TEST(OrderBookReplay, ReplaceAtSamePriceStillGoesToTheBack) {
+    OrderBook book;
+    book.add_resting(1, Side::Sell, 100, 10);
+    book.add_resting(2, Side::Sell, 100, 10);
+    ASSERT_EQ(book.replace(1, 3, 100, 10), R::Ok);
+    const auto trades = book.add_limit(9, Side::Buy, 100, 10);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_EQ(trades[0].maker_id, 2u);
+    EXPECT_TRUE(book.check_invariants());
+}
+
+TEST(OrderBookReplay, ReplaceOnlyOrderInLevelToNewLevel) {
+    OrderBook book;
+    book.add_resting(1, Side::Sell, 105, 10);
+    ASSERT_EQ(book.replace(1, 2, 104, 3), R::Ok);
+    EXPECT_EQ(book.best_ask(), 104);
+    EXPECT_EQ(book.depth(Side::Sell, 10).size(), 1u);
+    EXPECT_TRUE(book.check_invariants());
+}
+
+TEST(OrderBookReplay, ReplaceRejectsExplicitlyAndLeavesTheBookUnchanged) {
+    OrderBook book;
+    book.add_resting(1, Side::Buy, 100, 10);
+    book.add_resting(2, Side::Buy, 99, 10);
+    EXPECT_EQ(book.replace(7, 8, 100, 5), R::UnknownId);
+    EXPECT_EQ(book.replace(1, 2, 100, 5), R::DuplicateId);
+    EXPECT_EQ(book.replace(1, 3, 0, 5), R::InvalidPrice);
+    EXPECT_EQ(book.replace(1, 3, 100, 0), R::ZeroQuantity);
+    EXPECT_EQ(book.find(1)->price, 100);
+    EXPECT_EQ(book.find(1)->quantity, 10u);
+    EXPECT_FALSE(book.contains(3));
+    EXPECT_EQ(book.order_count(), 2u);
+    EXPECT_TRUE(book.check_invariants());
+}
+
+TEST(OrderBookReplay, FindReturnsTheRestingOrderWithoutCopying) {
     OrderBook book;
     book.add_resting(7, Side::Sell, 2'915'200, 300);
-    const auto o = book.find(7);
-    ASSERT_TRUE(o.has_value());
+    const ob::Order* o = book.find(7);
+    ASSERT_NE(o, nullptr);
     EXPECT_EQ(o->id, 7u);
     EXPECT_EQ(o->side, Side::Sell);
     EXPECT_EQ(o->price, 2'915'200);
     EXPECT_EQ(o->quantity, 300u);
-    EXPECT_FALSE(book.find(8).has_value());
+    book.reduce(7, 100);
+    EXPECT_EQ(o->quantity, 200u);  // same node: it views the book, it is not a copy
+    EXPECT_EQ(book.find(8), nullptr);
 }
 
 TEST(OrderBookReplay, DepthAggregatesBestLevelsFirst) {
@@ -618,11 +695,13 @@ TEST(OrderBookReplay, DepthAggregatesBestLevelsFirst) {
     EXPECT_EQ(bids[0].orders, 2u);
     EXPECT_EQ(bids[1].price, 99);
 
-    const auto asks = book.depth(Side::Sell, 10);
+    std::vector<OrderBook::LevelSummary> asks(8);  // reused buffer: cleared, then filled
+    book.depth(Side::Sell, 10, asks);
     ASSERT_EQ(asks.size(), 2u);
     EXPECT_EQ(asks[0].price, 101);
     EXPECT_EQ(asks[1].price, 103);
     EXPECT_EQ(asks[1].quantity, 7u);
+    EXPECT_TRUE(book.depth(Side::Sell, 0).empty());
 }
 
 TEST(OrderBookReplay, InvariantsHoldAcrossMixedOperations) {
@@ -631,11 +710,24 @@ TEST(OrderBookReplay, InvariantsHoldAcrossMixedOperations) {
         const Side side = id % 2 == 0 ? Side::Buy : Side::Sell;
         const ob::Price price = side == Side::Buy ? 100 - static_cast<ob::Price>(id % 5)
                                                   : 101 + static_cast<ob::Price>(id % 5);
-        ASSERT_TRUE(book.add_resting(id, side, price, 10));
+        ASSERT_EQ(book.add_resting(id, side, price, 10), R::Ok);
     }
     for (ob::OrderId id = 1; id <= 50; id += 3) book.reduce(id, 10);
     for (ob::OrderId id = 2; id <= 50; id += 5) book.cancel(id);
     for (ob::OrderId id = 4; id <= 50; id += 7) book.reduce(id, 3);
+    for (ob::OrderId id = 5; id <= 50; id += 4) book.replace(id, id + 1000, 100 + (id % 3), 4);
     std::string error;
     EXPECT_TRUE(book.check_invariants(&error)) << error;
+}
+
+TEST(OrderBookReplay, LiveMatchingStillWorksOnAReplayedBook) {
+    // Replay and live calls share the same levels and index, so they can be mixed.
+    OrderBook book;
+    book.add_resting(1, Side::Sell, 100, 10);
+    book.replace(1, 2, 101, 10);
+    const auto trades = book.add_limit(3, Side::Buy, 101, 4);
+    ASSERT_EQ(trades.size(), 1u);
+    EXPECT_EQ(trades[0].maker_id, 2u);
+    EXPECT_EQ(book.find(2)->quantity, 6u);
+    EXPECT_TRUE(book.check_invariants());
 }

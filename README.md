@@ -141,7 +141,7 @@ matching (ITCH reports executions that already happened).
 | `C` | Order Executed With Price | `reduce`; the execution price is reported apart from the resting price |
 | `X` | Order Cancel | `reduce` (partial cancel) |
 | `D` | Order Delete | `cancel` |
-| `U` | Order Replace | `cancel` the original, `add_resting` the new ref/price/shares on the original's side (new time priority) |
+| `U` | Order Replace | `replace`: re-key the original to the new ref/price/shares on its side (new time priority) |
 
 ```bash
 cmake --build build -j --target ob_itch_replay

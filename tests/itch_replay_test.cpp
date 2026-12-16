@@ -64,7 +64,7 @@ TEST(Replay, AddAndAddWithMpidInsertPassivelyWithIntegerPrices) {
     EXPECT_EQ(r.book().best_bid(), 2'915'200);  // $291.52 in Price(4) = 2,915,200 ticks
     EXPECT_EQ(r.book().best_ask(), 2'915'300);
     const auto o = r.book().find(100);  // the ITCH order reference is the book's order id
-    ASSERT_TRUE(o.has_value());
+    ASSERT_NE(o, nullptr);
     EXPECT_EQ(o->side, Side::Buy);
     EXPECT_EQ(o->quantity, 500u);
     EXPECT_EQ(r.stats().added_orders, 2u);
@@ -156,7 +156,7 @@ TEST(Replay, ReplaceInheritsSideTakesNewRefPriceSizeAndLosesPriority) {
              replace(kAapl, 2, 3, 250, 1'000'000)});
     EXPECT_FALSE(r.book().contains(2));
     const auto o = r.book().find(3);
-    ASSERT_TRUE(o.has_value());
+    ASSERT_NE(o, nullptr);
     EXPECT_EQ(o->side, Side::Buy);  // inherited: U carries no side
     EXPECT_EQ(o->price, 1'000'000);
     EXPECT_EQ(o->quantity, 250u);

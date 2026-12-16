@@ -8,6 +8,8 @@ namespace ob::itch {
 
 namespace {
 
+using Result = OrderBook::ReplayResult;
+
 const Header* header_of(const Message& m) {
     return std::visit(
         [](const auto& msg) -> const Header* {
@@ -71,53 +73,58 @@ bool Replayer::on_message(const Message& msg) {
 
 void Replayer::on_add(const AddOrder& a) {
     if (trim_symbol(a.stock) != ticker_) ++stats_.symbol_mismatch;
-    if (a.price == 0 || a.shares == 0) {
-        ++stats_.invalid_add;
-        return;
+    switch (book_.add_resting(a.order_ref, a.side, to_ticks(a.price), a.shares)) {
+        case Result::Ok:
+            ++stats_.added_orders;
+            stats_.added_shares += a.shares;
+            break;
+        case Result::DuplicateId:
+            ++stats_.duplicate_add_ref;
+            break;
+        default:
+            ++stats_.invalid_add;
+            break;  // InvalidPrice / ZeroQuantity
     }
-    if (!book_.add_resting(a.order_ref, a.side, to_ticks(a.price), a.shares)) {
-        ++stats_.duplicate_add_ref;
-        return;
-    }
-    ++stats_.added_orders;
-    stats_.added_shares += a.shares;
 }
 
 bool Replayer::reduce(std::uint64_t ref, Quantity shares) {
     switch (book_.reduce(ref, shares)) {
-        case OrderBook::ReduceResult::Reduced:
+        case Result::Ok:
             return true;
-        case OrderBook::ReduceResult::Removed:
+        case Result::Removed:
             ++stats_.orders_removed_by_execution_or_cancel;
             return true;
-        case OrderBook::ReduceResult::UnknownId:
+        case Result::UnknownId:
             ++stats_.unknown_ref;
             return false;
-        case OrderBook::ReduceResult::TooLarge:
+        case Result::QuantityTooLarge:
             ++stats_.over_reduction;
             return false;
-        case OrderBook::ReduceResult::ZeroQuantity:
+        case Result::ZeroQuantity:
             ++stats_.zero_share_reduction;
             return false;
+        default:
+            return false;  // not returned by reduce
     }
-    return false;
 }
 
 void Replayer::on_execution(const Header& h, std::uint64_t ref, Quantity shares,
                             std::uint64_t match, bool with_price, bool printable,
                             std::uint32_t price4) {
     // The resting order's side and display price must be read before the reduce, which may
-    // remove the order.
-    const std::optional<Order> resting = book_.find(ref);
+    // remove the order (and invalidate the pointer).
+    const Order* resting = book_.find(ref);
+    const Side side = resting != nullptr ? resting->side : Side::Buy;
+    const Price resting_price = resting != nullptr ? resting->price : 0;
     if (!reduce(ref, shares)) return;
 
     Execution ex;
     ex.timestamp_ns = h.timestamp_ns;
     ex.order_ref = ref;
     ex.match_number = match;
-    ex.side = resting->side;
-    ex.resting_price = resting->price;
-    ex.execution_price = with_price ? to_ticks(price4) : resting->price;
+    ex.side = side;
+    ex.resting_price = resting_price;
+    ex.execution_price = with_price ? to_ticks(price4) : resting_price;
     ex.shares = shares;
     ex.with_price = with_price;
     ex.printable = printable;
@@ -145,26 +152,22 @@ void Replayer::on_delete(const OrderDelete& d) {
 }
 
 void Replayer::on_replace(const OrderReplace& u) {
-    // The replacement inherits the original's side and stock (this book holds one stock), and
-    // takes the new ref, price and shares. Checks happen first so a bad message leaves the
-    // original order untouched.
-    const std::optional<Order> original = book_.find(u.original_order_ref);
-    if (!original) {
-        ++stats_.unknown_ref;
-        return;
+    // The book keeps the original's side (U carries none) and this book holds one stock, so the
+    // replacement inherits both. It takes the new ref, price and shares, and new time priority.
+    switch (book_.replace(u.original_order_ref, u.new_order_ref, to_ticks(u.price), u.shares)) {
+        case Result::Ok:
+            ++stats_.replaced_orders;
+            break;
+        case Result::UnknownId:
+            ++stats_.unknown_ref;
+            break;
+        case Result::DuplicateId:
+            ++stats_.replace_ref_reused;
+            break;
+        default:
+            ++stats_.invalid_add;
+            break;  // InvalidPrice / ZeroQuantity
     }
-    if (u.new_order_ref != u.original_order_ref && book_.contains(u.new_order_ref)) {
-        ++stats_.replace_ref_reused;
-        return;
-    }
-    if (u.price == 0 || u.shares == 0) {
-        ++stats_.invalid_add;
-        return;
-    }
-    book_.cancel(u.original_order_ref);
-    // add_resting appends to the back of the level: the replacement has new time priority.
-    book_.add_resting(u.new_order_ref, original->side, to_ticks(u.price), u.shares);
-    ++stats_.replaced_orders;
 }
 
 void Replayer::check_top_of_book(std::uint64_t ts) {

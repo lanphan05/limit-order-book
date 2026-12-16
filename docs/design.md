@@ -202,3 +202,49 @@ Write one entry per decision or optimization. Interviewers love this.
 - **Known limitations:** one ticker per run. `volume_at` and `depth` walk each level (fine at
   AAPL's book size; the week 3 level/pool redesign addresses it). Snapshots are by message count,
   not wall-clock time.
+
+### 2026-12-16: Replay API on `OrderBook`: explicit results, `replace`, no extra allocations
+- **Context:** the replay calls must stay apart from live matching, report every rejected
+  message precisely, and not allocate or copy more than the data structure needs.
+- **Mapping of the requested operations to the existing API (no duplicates):**
+  `insertPassive` -> `add_resting`; `reduceQuantity` -> `reduce`; `cancelOrder` and
+  `deleteOrder` -> the existing `cancel` (they are the same operation on this book);
+  `replaceOrder` -> new `replace`; `findOrder` -> `find`; `bestBid`/`bestAsk` -> the existing
+  `best_bid`/`best_ask`; `getDepth` -> `depth`. `modify` stays the *live* cancel-replace: it may
+  match, so replay never calls it.
+- **Choices:**
+  1. **One result enum, `OrderBook::ReplayResult`**, for `add_resting`, `reduce` and `replace`:
+     `Ok`, `Removed`, `UnknownId`, `DuplicateId`, `InvalidPrice`, `ZeroQuantity`,
+     `QuantityTooLarge`. Validation runs before any change, so a rejection leaves the book as it
+     was.
+  2. **Separation from matching:** the replay calls never reach `match()`; `add_resting` has its
+     own insert path instead of `add_limit`. Both families share the same levels and index, so a
+     replayed book can still be traded against in tests.
+  3. **`replace` reuses memory:** it `splice`s the existing list node to the back of the new level
+     (no node allocation, no copy, iterators stay valid) and re-keys the index entry with
+     `unordered_map::extract` / `insert` (no hash-node allocation). Only a brand-new price level
+     allocates a map node. Replace at the same price still goes to the back (loses priority).
+  4. **Fewer hash lookups:** `add_resting` uses one `try_emplace` for the duplicate check and the
+     insert (was `contains` + `operator[]`); `reduce` to zero erases through the iterator it
+     already found (was a second lookup through `cancel`).
+  5. **`find` returns `const Order*`** (no copy; valid until the next change to the book).
+     `depth` has an overload that fills a caller-owned vector, so periodic snapshots stop
+     allocating once the vector has capacity.
+- **Complexity** (n resting orders, L price levels on the side touched, k orders in one level):
+
+  | Operation | Time | Allocation |
+  | --- | --- | --- |
+  | `add_resting` | O(log L) map + O(1) avg hash | list node + hash node; map node only for a new level |
+  | `reduce` (partial) | O(1) avg | none |
+  | `reduce` (to zero), `cancel` | O(1) avg hash + O(log L) map find | none (frees node; frees level if empty) |
+  | `replace` | O(1) avg hash + O(log L) map (find old level, find/insert new) | none unless the new price is a new level |
+  | `find`, `contains` | O(1) avg | none |
+  | `best_bid`, `best_ask` | O(1) (`map::begin`) | none |
+  | `depth(side, d)` | O(d + orders in those d levels) | none with the out-parameter form once it has capacity |
+  | `volume_at` | O(log L + k) | none |
+  | `check_invariants` | O(n) average | none (error string only on failure) |
+
+  Space is O(n + L): per order one `std::list` node (24-byte `Order` + 2 pointers) and one hash
+  node (key + 24-byte `Locator` + next pointer) plus bucket array; per level one map node. The
+  `log L` map steps and the per-level walk in `depth`/`volume_at` are what the week 3 design
+  (price-indexed level array, cached level totals, intrusive lists in a pool) removes.
