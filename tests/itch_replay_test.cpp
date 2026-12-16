@@ -696,3 +696,193 @@ TEST(Filter, PendingCapacityOverflowIsCounted) {
     EXPECT_EQ(r.pending().held(), 2u);
     EXPECT_EQ(r.pending().overflow(), 1u);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The replay driver: timed snapshots, error reporting and strict mode (used by ob_itch_replay)
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+// A frame whose type is known but that is too short (an Add Order cut to 20 of 36 bytes).
+Msg malformed_add() {
+    Msg m = add_order(kAapl, 77, 'B', 100, "AAPL", 1'000'000);
+    m.bytes.resize(20);
+    return m;
+}
+
+ReplayReport run_driver(StockFilter& sink, const std::vector<Msg>& msgs, const ReplayOptions& opt) {
+    const auto data = frames(msgs);
+    MemorySource src(Bytes(data.data(), data.size()), 7);
+    return replay(src, sink, opt);
+}
+
+constexpr std::uint64_t kSec = 1'000'000'000;
+
+}  // namespace
+
+TEST(ReplayDriver, ParsesTimesOfDay) {
+    EXPECT_EQ(parse_time_of_day("09:30"), 34'200 * kSec);
+    EXPECT_EQ(parse_time_of_day("9:30"), 34'200 * kSec);
+    EXPECT_EQ(parse_time_of_day("16:00:00"), 57'600 * kSec);
+    EXPECT_EQ(parse_time_of_day("12:00:00.5"), 43'200 * kSec + 500'000'000);
+    EXPECT_EQ(parse_time_of_day("00:00:00.000000001"), 1u);
+    EXPECT_EQ(parse_time_of_day("24:00"), 86'400 * kSec);
+    for (const char* bad :
+         {"", "9", "930", "09:3", "09:60", "24:00:01", "25:00", "09:30:60", "09:30:00.",
+          "09:30:00.1234567890", "ab:cd", "09:30x", " 09:30", "09:30:00,5", "-1:00"}) {
+        EXPECT_FALSE(parse_time_of_day(bad).has_value()) << bad;
+    }
+    EXPECT_EQ(format_time_of_day(34'200 * kSec + 1), "09:30:00.000000001");
+}
+
+TEST(ReplayDriver, SnapshotTimesSeeEveryMessageUpToThatTime) {
+    SingleStockFilter sink("AAPL");
+    std::vector<std::size_t> orders;
+    std::vector<std::uint64_t> at;
+    ReplayOptions opt;
+    opt.snapshot_times_ns = {150, 200, 250, 1'000};
+    opt.on_snapshot_time = [&](std::uint64_t t) {
+        at.push_back(t);
+        orders.push_back(sink.book().order_count());
+    };
+    const ReplayReport rep = run_driver(
+        sink,
+        {stock_directory(kAapl, "AAPL", 50), add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 100),
+         add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000, 200), del(kAapl, 1, 300)},
+        opt);
+    EXPECT_TRUE(rep.complete());
+    EXPECT_EQ(at, (std::vector<std::uint64_t>{150, 200, 250, 1'000}));
+    // 150: after #1 only. 200: a message stamped exactly 200 is included. 1000: after the last
+    // message, taken at the end because the whole feed was read.
+    EXPECT_EQ(orders, (std::vector<std::size_t>{1, 2, 2, 1}));
+    EXPECT_EQ(rep.snapshots_taken, 4u);
+    EXPECT_EQ(rep.snapshots_missed, 0u);
+}
+
+TEST(ReplayDriver, SnapshotTimesAfterAnIncompleteReplayAreMissed) {
+    SingleStockFilter sink("AAPL");
+    ReplayOptions opt;
+    opt.max_frames = 2;
+    opt.snapshot_times_ns = {75, 1'000};
+    std::vector<std::uint64_t> at;
+    opt.on_snapshot_time = [&](std::uint64_t t) { at.push_back(t); };
+    const ReplayReport rep =
+        run_driver(sink,
+                   {stock_directory(kAapl, "AAPL", 50),
+                    add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 100), del(kAapl, 1, 300)},
+                   opt);
+    EXPECT_FALSE(rep.complete());
+    // 75 was passed by the message at 100; 1000 was never reached and the feed was not read to
+    // the end, so the book at 1000 is unknown: it is reported missing, not taken.
+    EXPECT_EQ(at, (std::vector<std::uint64_t>{75}));
+    EXPECT_EQ(rep.snapshots_missed, 1u);
+}
+
+TEST(ReplayDriver, DecodeErrorsAreReportedAndSkipped) {
+    SingleStockFilter sink("AAPL");
+    std::vector<DecodeIssue> issues;
+    ReplayOptions opt;
+    opt.on_decode_error = [&](const DecodeIssue& d) { issues.push_back(d); };
+    Msg unknown_type = Msg().header('Z', kAapl, 3).u64(1);
+    const ReplayReport rep =
+        run_driver(sink,
+                   {stock_directory(kAapl, "AAPL"), malformed_add(),
+                    add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000), unknown_type},
+                   opt);
+    EXPECT_EQ(rep.decode_errors, 2u);
+    ASSERT_EQ(issues.size(), 2u);
+    EXPECT_EQ(issues[0].frame, 2u);
+    EXPECT_EQ(issues[0].type, 'A');
+    EXPECT_EQ(issues[0].length, 20u);
+    EXPECT_EQ(issues[0].status, DecodeStatus::Truncated);
+    EXPECT_EQ(issues[1].frame, 4u);
+    EXPECT_EQ(issues[1].status, DecodeStatus::Unsupported);
+    EXPECT_TRUE(sink.book().contains(1));  // the replay carried on past the bad frame
+    EXPECT_TRUE(rep.complete());
+}
+
+TEST(ReplayDriver, StrictStopsAtTheFirstDecodeError) {
+    SingleStockFilter sink("AAPL");
+    ReplayOptions opt;
+    opt.stop_on_error = true;
+    const ReplayReport rep = run_driver(sink,
+                                        {stock_directory(kAapl, "AAPL"), malformed_add(),
+                                         add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)},
+                                        opt);
+    EXPECT_TRUE(rep.stopped_on_error);
+    EXPECT_FALSE(rep.complete());
+    EXPECT_EQ(rep.frames, 2u);
+    EXPECT_NE(rep.stop_reason.find("frame 2"), std::string::npos) << rep.stop_reason;
+    EXPECT_FALSE(sink.book().contains(1));  // nothing after the bad frame was applied
+}
+
+TEST(ReplayDriver, ReplayProblemsAreReportedAndStrictStopsAtTheFirst) {
+    const std::vector<Msg> msgs = {stock_directory(kAapl, "AAPL"),
+                                   add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000),
+                                   del(kAapl, 99, 40),       // unknown ref
+                                   executed(kAapl, 1, 500),  // more than remain
+                                   add_order(kAapl, 2, 'S', 100, "AAPL", 1'010'000)};
+    {
+        SingleStockFilter sink("AAPL");
+        std::vector<BookProblem> seen;
+        std::vector<std::string> symbols;
+        sink.problem_listener = [&](const BookProblem& p) {
+            seen.push_back(p);
+            symbols.emplace_back(p.symbol);
+        };
+        const ReplayReport rep = run_driver(sink, msgs, ReplayOptions{});
+        EXPECT_TRUE(rep.complete());
+        EXPECT_EQ(rep.replay_problems, 2u);
+        ASSERT_EQ(seen.size(), 2u);
+        EXPECT_EQ(seen[0].kind, ReplayProblem::UnknownRef);
+        EXPECT_EQ(seen[0].type, 'D');
+        EXPECT_EQ(seen[0].order_ref, 99u);
+        EXPECT_EQ(seen[0].timestamp_ns, 40u);
+        EXPECT_EQ(seen[0].stock_locate, kAapl);
+        EXPECT_EQ(symbols[0], "AAPL");
+        EXPECT_EQ(seen[1].kind, ReplayProblem::OverReduction);
+        EXPECT_EQ(seen[1].type, 'E');
+        EXPECT_TRUE(sink.book().contains(2));
+    }
+    {
+        SingleStockFilter sink("AAPL");
+        ReplayOptions opt;
+        opt.stop_on_error = true;
+        const ReplayReport rep = run_driver(sink, msgs, opt);
+        EXPECT_TRUE(rep.stopped_on_error);
+        EXPECT_EQ(rep.frames, 3u);
+        EXPECT_EQ(rep.replay_problems, 1u);
+        EXPECT_FALSE(sink.book().contains(2));
+    }
+}
+
+TEST(ReplayDriver, AllStocksFilterCountsProblemsOverEveryBook) {
+    AllStocksFilter sink;
+    std::vector<std::string> symbols;
+    sink.problem_listener = [&](const BookProblem& p) { symbols.emplace_back(p.symbol); };
+    const ReplayReport rep = run_driver(
+        sink,
+        {stock_directory(kAapl, "AAPL"), stock_directory(kMsft, "MSFT"), del(kMsft, 5),
+         add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000), cancel(kAapl, 1, 0), del(kAapl, 6)},
+        ReplayOptions{});
+    EXPECT_EQ(rep.replay_problems, 3u);
+    EXPECT_EQ(sink.problem_count(), 3u);
+    EXPECT_EQ(symbols, (std::vector<std::string>{"MSFT", "AAPL", "AAPL"}));
+    sink.reset();
+    EXPECT_EQ(sink.problem_count(), 0u);
+}
+
+TEST(ReplayDriver, StrictOnACleanFeedChangesNothing) {
+    const std::vector<Msg> msgs = {stock_directory(kAapl, "AAPL"),
+                                   add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000),
+                                   executed(kAapl, 1, 40), cancel(kAapl, 1, 10)};
+    SingleStockFilter lenient("AAPL"), strict("AAPL");
+    ReplayOptions opt;
+    opt.check_every = 1;
+    const ReplayReport a = run_driver(lenient, msgs, opt);
+    opt.stop_on_error = true;
+    const ReplayReport b = run_driver(strict, msgs, opt);
+    EXPECT_TRUE(b.complete());
+    EXPECT_FALSE(b.stopped_on_error);
+    EXPECT_EQ(a.applied_messages, b.applied_messages);
+    EXPECT_EQ(strict.book().find(1)->quantity, 50u);
+}

@@ -1,25 +1,27 @@
-// Rebuilds order books from a Nasdaq TotalView-ITCH 5.0 file (stage 2).
+// ob_itch_replay: rebuilds order books from a Nasdaq TotalView-ITCH 5.0 file (historical replay).
 //
-//   One ticker (any symbol in the file's Stock Directory):
-//     ./build/ob_itch_replay FILE.gz --ticker AAPL [--limit FRAMES] [--check-every N]
-//         [--snapshot-every N --snapshot-csv FILE] [--depth D] [--stop-at-open]
-//   Every stock, one independent book each:
-//     ./build/ob_itch_replay FILE.gz --all-symbols [--limit FRAMES] [--check-every N]
-//         [--summary-csv FILE] [--top N]
+//   ./build/ob_itch_replay FILE[.gz] --ticker AAPL [--depth 10] [--strict] [--verbose]
+//       [--snapshot-times 09:30,12:00,16:00] [--output snapshots.csv]
+//   ./build/ob_itch_replay FILE[.gz] --all-symbols [--summary-csv FILE] [--top N]
+//   ./build/ob_itch_replay --help            (every option)
 //
-// The ticker is resolved to its stock locate from the file's own Stock Directory ('R')
-// messages; nothing is hard-coded. Only messages with that locate touch the book. A ticker not
-// in the feed is reported once the whole feed has been read (no directory message can follow),
-// with exit code 3; --stop-at-open gives up at the market open instead. Replay never matches:
-// ITCH reports executions that already happened.
+// The file is streamed through zlib in 1 MiB chunks (never loaded whole), decoded with the
+// stage 1 decoder and applied in feed order. The ticker is resolved to its stock locate from
+// the file's own Stock Directory ('R') messages; only messages with that locate touch the book.
+// Replay never matches: ITCH reports executions that already happened.
 //
-// Exit code: 0 clean; 2 replay problems (decode errors, reference problems, invariant failure,
-// crossed during regular hours, or the feed ended early); 3 the ticker could not be resolved
-// from the feed's Stock Directory; 1 usage or open errors.
+// Malformed frames and replay problems (unknown refs, over-executions, ...) are reported on
+// stderr as they happen (the first 10 of each; all with --verbose) and counted in the summary.
+// --strict stops at the first one instead.
+//
+// Exit code: 0 clean; 1 usage, input or output file error; 2 replay errors (decode errors,
+// replay problems, invariant failure, crossed during regular hours, a --strict stop) or a feed
+// that ended early (truncated or corrupt); 3 the ticker is not in the feed's Stock Directory.
 
 #include "orderbook/itch_replay.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -36,22 +38,39 @@ namespace {
 
 using namespace ob::itch;
 
-void usage(const char* argv0) {
-    std::fprintf(stderr,
-                 "usage: %s FILE[.gz] --ticker SYMBOL [--limit FRAMES] [--check-every N]\n"
-                 "           [--snapshot-every N --snapshot-csv FILE] [--depth LEVELS]\n"
-                 "           [--stop-at-open]\n"
-                 "       %s FILE[.gz] --all-symbols [--limit FRAMES] [--check-every N]\n"
-                 "           [--summary-csv FILE] [--top N]\n",
+void usage(std::FILE* out, const char* argv0) {
+    std::fprintf(out,
+                 "usage: %s FILE[.gz] --ticker SYMBOL [options]\n"
+                 "       %s FILE[.gz] --all-symbols [options]\n"
+                 "\n"
+                 "Replays a Nasdaq TotalView-ITCH 5.0 file (gzip or plain) into order books.\n"
+                 "\n"
+                 "  --ticker SYMBOL         replay one stock (case-insensitive, e.g. AAPL)\n"
+                 "  --all-symbols           replay every stock, one book each\n"
+                 "  --depth N               price levels per side to print / snapshot (default 5)\n"
+                 "  --snapshot-times LIST   book snapshots at these times of day, e.g.\n"
+                 "                          09:30,12:00,16:00 (HH:MM[:SS[.fraction]], Eastern)\n"
+                 "  --snapshot-every N      book snapshot every N ticker messages\n"
+                 "  --output FILE           write snapshots to FILE as CSV (without it,\n"
+                 "                          --snapshot-times prints them in the summary)\n"
+                 "  --strict                stop at the first decode error, replay problem or\n"
+                 "                          invariant failure (exit 2)\n"
+                 "  --verbose               report every error (not just the first 10 of each\n"
+                 "                          kind) and progress every 10M frames, on stderr\n"
+                 "  --check-every N         check book invariants every N applied messages\n"
+                 "  --limit FRAMES          stop after FRAMES frames\n"
+                 "  --stop-at-open          give up at 09:30 if the ticker has no directory entry\n"
+                 "  --summary-csv FILE      (--all-symbols) one row per symbol\n"
+                 "  --top N                 (--all-symbols) busiest symbols to list (default 20)\n"
+                 "  -h, --help              show this help\n"
+                 "\n"
+                 "Exit code: 0 clean; 1 usage or file error; 2 replay errors or feed ended\n"
+                 "early; 3 ticker not in the feed.\n",
                  argv0, argv0);
 }
 
 std::string clock_time(std::uint64_t ns) {
-    const std::uint64_t s = ns / 1'000'000'000;
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 ".%09" PRIu64, s / 3600,
-                  (s / 60) % 60, s % 60, ns % 1'000'000'000);
-    return buf;
+    return format_time_of_day(ns);
 }
 
 // Book ticks (1 tick = $0.0001) as a dollar string, without going through floating point.
@@ -72,17 +91,132 @@ struct FileCloser {
 };
 using File = std::unique_ptr<std::FILE, FileCloser>;
 
-void write_snapshot(std::FILE* out, const SingleStockFilter& r, std::size_t levels,
-                    std::vector<ob::OrderBook::LevelSummary>& buf) {
-    const auto ts = r.last_timestamp_ns();
+// Command-line settings shared by both modes.
+struct Cli {
+    std::string path;
+    std::optional<std::string> ticker;
+    bool all_symbols = false;
+    bool stop_at_open = false;
+    bool strict = false;
+    bool verbose = false;
+    std::size_t levels = 5;
+    std::size_t top = 20;
+    std::vector<std::uint64_t> snapshot_times;  // ns since midnight, ascending, unique
+    std::string output_path;                    // snapshot CSV
+    std::string summary_path;                   // --all-symbols CSV
+    ReplayOptions opt;
+};
+
+// One book snapshot: the top `levels` of each side at a moment.
+struct Snapshot {
+    std::uint64_t timestamp_ns = 0;
+    bool timed = false;  // from --snapshot-times (else --snapshot-every)
+    std::size_t orders = 0;
+    std::vector<ob::OrderBook::LevelSummary> bids, asks;
+};
+
+Snapshot take_snapshot(const ob::OrderBook& book, std::uint64_t ts, bool timed,
+                       std::size_t levels) {
+    Snapshot snap;
+    snap.timestamp_ns = ts;
+    snap.timed = timed;
+    snap.orders = book.order_count();
+    book.depth(ob::Side::Buy, levels, snap.bids);
+    book.depth(ob::Side::Sell, levels, snap.asks);
+    return snap;
+}
+
+void write_snapshot_csv(std::FILE* out, const Snapshot& snap) {
+    const std::string time = clock_time(snap.timestamp_ns);
     for (const ob::Side side : {ob::Side::Buy, ob::Side::Sell}) {
-        r.book().depth(side, levels, buf);
-        for (std::size_t i = 0; i < buf.size(); ++i) {
-            std::fprintf(out, "%" PRIu64 ",%s,%s,%zu,%" PRId64 ",%" PRIu64 ",%zu\n", ts,
-                         clock_time(ts).c_str(), side == ob::Side::Buy ? "bid" : "ask", i + 1,
-                         buf[i].price, buf[i].quantity, buf[i].orders);
+        const auto& levels = side == ob::Side::Buy ? snap.bids : snap.asks;
+        for (std::size_t i = 0; i < levels.size(); ++i) {
+            std::fprintf(out, "%s,%" PRIu64 ",%s,%s,%zu,%s,%" PRId64 ",%" PRIu64 ",%zu\n",
+                         snap.timed ? "time" : "every", snap.timestamp_ns, time.c_str(),
+                         side == ob::Side::Buy ? "bid" : "ask", i + 1,
+                         dollars(levels[i].price).c_str(), levels[i].price, levels[i].quantity,
+                         levels[i].orders);
         }
     }
+}
+
+void print_levels(const std::vector<ob::OrderBook::LevelSummary>& bids,
+                  const std::vector<ob::OrderBook::LevelSummary>& asks) {
+    for (std::size_t i = 0; i < std::max(bids.size(), asks.size()); ++i) {
+        std::string left, right;
+        if (i < bids.size()) {
+            left = std::to_string(bids[i].quantity) + " @ " + dollars(bids[i].price);
+        }
+        if (i < asks.size()) {
+            right = dollars(asks[i].price) + " x " + std::to_string(asks[i].quantity);
+        }
+        std::printf("  %24s | %-24s\n", left.c_str(), right.c_str());
+    }
+    if (bids.empty() && asks.empty()) std::printf("  (empty book)\n");
+}
+
+// Reports decode errors and replay problems on stderr as they happen: the first kShown of each
+// kind, or all of them with --verbose.
+class ErrorLog {
+  public:
+    static constexpr std::uint64_t kShown = 10;
+    explicit ErrorLog(bool verbose) : verbose_(verbose) {}
+
+    void decode_error(const DecodeIssue& d) {
+        if (!show(decode_errors_)) return;
+        const char type = d.type >= 0x20 && d.type < 0x7f ? d.type : '?';
+        std::fprintf(stderr, "decode error: frame %" PRIu64 ", type '%c' (0x%02x), %zu bytes: %s\n",
+                     d.frame, type, static_cast<unsigned>(static_cast<unsigned char>(d.type)),
+                     d.length, d.reason);
+    }
+    void problem(const BookProblem& p) {
+        if (!show(problems_)) return;
+        std::fprintf(stderr, "replay problem: %s %.*s (locate %u) %c ref %" PRIu64 ": %s\n",
+                     clock_time(p.timestamp_ns).c_str(), static_cast<int>(p.symbol.size()),
+                     p.symbol.data(), p.stock_locate, p.type, p.order_ref,
+                     replay_problem_name(p.kind));
+    }
+    // A note for whatever was not shown.
+    void finish() const {
+        if (decode_errors_ > kShown && !verbose_) {
+            std::fprintf(stderr,
+                         "(%" PRIu64 " more decode errors not shown; --verbose shows all)\n",
+                         decode_errors_ - kShown);
+        }
+        if (problems_ > kShown && !verbose_) {
+            std::fprintf(stderr,
+                         "(%" PRIu64 " more replay problems not shown; --verbose shows all)\n",
+                         problems_ - kShown);
+        }
+    }
+
+  private:
+    bool show(std::uint64_t& count) { return ++count <= kShown || verbose_; }
+    bool verbose_;
+    std::uint64_t decode_errors_ = 0;
+    std::uint64_t problems_ = 0;
+};
+
+// Hooks the error log, strict mode and --verbose progress into the replay options.
+void wire_reporting(const Cli& cli, ReplayOptions& opt, ErrorLog& log) {
+    opt.stop_on_error = cli.strict;
+    opt.on_decode_error = [&log](const DecodeIssue& d) { log.decode_error(d); };
+    if (cli.verbose) {
+        opt.progress_every = 10'000'000;
+        opt.on_progress = [](const ReplayReport& r) {
+            std::fprintf(stderr, "progress: %" PRIu64 " frames, %" PRIu64 " applied\n", r.frames,
+                         r.applied_messages);
+        };
+    }
+}
+
+// The end of the summary common to both modes: a --strict stop. Returns true if it stopped.
+bool print_strict_stop(const ReplayReport& rep) {
+    if (!rep.stopped_on_error) return false;
+    std::printf("\nSTOPPED (--strict) after frame %" PRIu64 ": %s\n", rep.frames,
+                rep.stop_reason.c_str());
+    std::fprintf(stderr, "error: --strict: %s\n", rep.stop_reason.c_str());
+    return true;
 }
 
 std::uint64_t total_messages(const ReplayStats& s) {
@@ -93,10 +227,20 @@ std::uint64_t total_messages(const ReplayStats& s) {
 
 void print_report_header(const std::string& path, const ReplayReport& rep, double secs) {
     std::printf("  frames read            %15" PRIu64 "  (%.2f s)\n", rep.frames, secs);
-    std::printf("  decode errors          %15" PRIu64 "\n", rep.decode_errors);
+    std::printf("  decode errors          %15" PRIu64 "  (malformed frames, skipped)\n",
+                rep.decode_errors);
+    std::printf("  replay problems        %15" PRIu64 "\n", rep.replay_problems);
     if (rep.stopped_at_limit) std::printf("  stopped at --limit\n");
-    if (!rep.source_error.empty()) std::printf("  SOURCE ERROR: %s\n", rep.source_error.c_str());
-    (void)path;
+    if (!rep.source_error.empty()) {
+        std::printf("  SOURCE ERROR: %s\n", rep.source_error.c_str());
+        std::fprintf(stderr, "error: %s: %s\n", path.c_str(), rep.source_error.c_str());
+    }
+    if (rep.final_status == FrameStatus::TruncatedLength ||
+        rep.final_status == FrameStatus::TruncatedPayload) {
+        std::printf("  FEED ENDED EARLY: the last frame is cut off\n");
+        std::fprintf(stderr, "error: %s ends in the middle of a frame (truncated file?)\n",
+                     path.c_str());
+    }
 }
 
 void print_invariants(const ReplayReport& rep) {
@@ -151,34 +295,52 @@ int report_unresolved(const std::string& ticker, const SingleStockFilter& replay
 // ------------------------------------------------------------------------------------------
 // --ticker
 // ------------------------------------------------------------------------------------------
-int run_single(const std::string& path, ByteSource& source, const std::string& ticker,
-               ReplayOptions opt, const std::string& csv_path, std::size_t levels,
-               bool stop_at_open) {
+int run_single(const Cli& cli, ByteSource& source) {
+    const std::string& ticker = *cli.ticker;
+    const std::string& path = cli.path;
+    const std::size_t levels = cli.levels;
+    ReplayOptions opt = cli.opt;
+    ErrorLog log(cli.verbose);
+    wire_reporting(cli, opt, log);
+
     // The ticker is stored as given (normalised) and resolved to its stock locate when its
     // Stock Directory message arrives; from then on every message is matched by that cached
     // 16-bit locate, never by string.
     SingleStockFilter replayer(ticker);
+    replayer.problem_listener = [&log](const BookProblem& p) { log.problem(p); };
     // A ticker is only reported missing once no more directory messages can arrive: at the end
     // of the feed. Directory messages normally all precede the open, but a stock listed during
     // the day gets its entry later, so stopping at the open is opt-in (--stop-at-open).
-    if (stop_at_open) {
+    if (cli.stop_at_open) {
         opt.stop_if = [&] {
             return !replayer.locate() && replayer.phase() != MarketPhase::PreMarket;
         };
     }
 
     File csv;
-    std::vector<ob::OrderBook::LevelSummary> depth_buf;
-    depth_buf.reserve(levels);
-    if (opt.snapshot_every != 0) {
-        csv.reset(csv_path.empty() ? nullptr : std::fopen(csv_path.c_str(), "w"));
+    if (!cli.output_path.empty()) {
+        csv.reset(std::fopen(cli.output_path.c_str(), "w"));
         if (!csv) {
-            std::fprintf(stderr, "error: --snapshot-every needs a writable --snapshot-csv FILE\n");
+            std::fprintf(stderr, "error: cannot write %s\n", cli.output_path.c_str());
             return 1;
         }
-        std::fprintf(csv.get(), "timestamp_ns,time,side,level,price_ticks,shares,orders\n");
-        opt.on_snapshot = [&] { write_snapshot(csv.get(), replayer, levels, depth_buf); };
+        std::fprintf(csv.get(),
+                     "snapshot,timestamp_ns,time,side,level,price,price_ticks,shares,orders\n");
     }
+    std::vector<Snapshot> timed;  // --snapshot-times, kept for the summary
+    if (opt.snapshot_every != 0) {
+        opt.on_snapshot = [&] {
+            write_snapshot_csv(
+                csv.get(),
+                take_snapshot(replayer.book(), replayer.last_timestamp_ns(), false, levels));
+        };
+    }
+    opt.snapshot_times_ns = cli.snapshot_times;
+    opt.on_snapshot_time = [&](std::uint64_t t) {
+        timed.push_back(take_snapshot(replayer.book(), t, true, levels));
+        if (csv) write_snapshot_csv(csv.get(), timed.back());
+        if (cli.verbose) std::fprintf(stderr, "snapshot at %s\n", clock_time(t).c_str());
+    };
 
     const auto t0 = std::chrono::steady_clock::now();
     const ReplayReport rep = replay(source, replayer, opt);
@@ -248,33 +410,47 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
     std::printf("  first locked %s, first crossed %s\n", optional_time(s.first_locked_ns).c_str(),
                 optional_time(s.first_crossed_ns).c_str());
 
+    if (!timed.empty() || rep.snapshots_missed != 0) {
+        std::printf("\nSnapshots (top %zu levels; the book after every message up to that time)\n",
+                    levels);
+        for (const Snapshot& snap : timed) {
+            std::printf("  at %s: %zu orders resting\n", clock_time(snap.timestamp_ns).c_str(),
+                        snap.orders);
+            print_levels(snap.bids, snap.asks);
+        }
+        if (rep.snapshots_missed != 0) {
+            std::printf("  %" PRIu64 " snapshot time(s) not reached (the replay stopped first)\n",
+                        rep.snapshots_missed);
+        }
+    }
+    if (csv) std::printf("\nSnapshots written to %s\n", cli.output_path.c_str());
+
     std::printf("\nBook at %s: %zu orders resting\n",
                 clock_time(replayer.last_timestamp_ns()).c_str(), book.order_count());
-    const auto bids = book.depth(ob::Side::Buy, levels);
-    const auto asks = book.depth(ob::Side::Sell, levels);
-    for (std::size_t i = 0; i < std::max(bids.size(), asks.size()); ++i) {
-        std::string left, right;
-        if (i < bids.size()) {
-            left = std::to_string(bids[i].quantity) + " @ " + dollars(bids[i].price);
-        }
-        if (i < asks.size()) {
-            right = dollars(asks[i].price) + " x " + std::to_string(asks[i].quantity);
-        }
-        std::printf("  %24s | %-24s\n", left.c_str(), right.c_str());
-    }
+    print_levels(book.depth(ob::Side::Buy, levels), book.depth(ob::Side::Sell, levels));
+    log.finish();
 
+    if (print_strict_stop(rep)) return 2;
     const bool clean = rep.decode_errors == 0 && s.problems() == 0 && rep.invariant_failures == 0 &&
                        rep.source_error.empty() && s.crossed[kRegular] == 0 &&
-                       replayer.pending().overflow() == 0;
+                       replayer.pending().overflow() == 0 &&
+                       rep.final_status != FrameStatus::TruncatedLength &&
+                       rep.final_status != FrameStatus::TruncatedPayload;
     return clean ? 0 : 2;
 }
 
 // ------------------------------------------------------------------------------------------
 // --all-symbols
 // ------------------------------------------------------------------------------------------
-int run_all(const std::string& path, ByteSource& source, const ReplayOptions& opt,
-            const std::string& summary_path, std::size_t top) {
+int run_all(const Cli& cli, ByteSource& source) {
+    const std::string& path = cli.path;
+    const std::string& summary_path = cli.summary_path;
+    const std::size_t top = cli.top;
+    ReplayOptions opt = cli.opt;
+    ErrorLog log(cli.verbose);
+    wire_reporting(cli, opt, log);
     AllStocksFilter multi;
+    multi.problem_listener = [&log](const BookProblem& p) { log.problem(p); };
     const auto t0 = std::chrono::steady_clock::now();
     const ReplayReport rep = replay(source, multi, opt);
     const double secs =
@@ -380,62 +556,155 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
         std::printf("\nPer-symbol summary written to %s\n", summary_path.c_str());
     }
 
+    log.finish();
+    if (print_strict_stop(rep)) return 2;
     const bool clean = rep.decode_errors == 0 && books_with_problems == 0 &&
                        rep.invariant_failures == 0 && rep.source_error.empty() &&
-                       books_crossed_regular == 0 && multi.pending().overflow() == 0;
+                       books_crossed_regular == 0 && multi.pending().overflow() == 0 &&
+                       rep.final_status != FrameStatus::TruncatedLength &&
+                       rep.final_status != FrameStatus::TruncatedPayload;
     return clean ? 0 : 2;
 }
 
-}  // namespace
+// Parses a whole non-negative decimal number; nullopt for anything else.
+std::optional<std::uint64_t> parse_count(const char* text) {
+    if (text == nullptr || *text < '0' || *text > '9') return std::nullopt;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(text, &end, 10);
+    if (errno != 0 || *end != '\0') return std::nullopt;
+    return v;
+}
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        usage(argv[0]);
+// "09:30,12:00,16:00" -> sorted, unique ns-since-midnight values; nullopt on any bad entry.
+std::optional<std::vector<std::uint64_t>> parse_times(const std::string& list) {
+    std::vector<std::uint64_t> out;
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t comma = list.find(',', pos);
+        const std::string item = list.substr(pos, comma == std::string::npos ? comma : comma - pos);
+        const auto t = parse_time_of_day(item);
+        if (!t) {
+            std::fprintf(stderr,
+                         "error: \"%s\" is not a time of day (H:MM or HH:MM[:SS[.fraction]])\n",
+                         item.c_str());
+            return std::nullopt;
+        }
+        out.push_back(*t);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Fills `cli` from argv. Returns an exit code to stop with (0 after --help), or nullopt to run.
+std::optional<int> parse_args(int argc, char** argv, Cli& cli) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            usage(stdout, argv[0]);
+            return 0;
+        }
+    }
+    if (argc < 2 || argv[1][0] == '-') {
+        std::fprintf(stderr, "error: the first argument must be the ITCH file\n");
+        usage(stderr, argv[0]);
         return 1;
     }
-    const std::string path = argv[1];
+    cli.path = argv[1];
     std::optional<std::string> ticker_arg;
-    bool all_symbols = false;
-    bool stop_at_open = false;
-    std::string csv_path, summary_path;
-    std::size_t levels = 5, top = 20;
-    ReplayOptions opt;
     for (int i = 2; i < argc; ++i) {
-        const bool has_value = i + 1 < argc;
-        if (std::strcmp(argv[i], "--ticker") == 0 && has_value) {
-            ticker_arg = argv[++i];
-        } else if (std::strcmp(argv[i], "--all-symbols") == 0) {
-            all_symbols = true;
-        } else if (std::strcmp(argv[i], "--stop-at-open") == 0) {
-            stop_at_open = true;
-        } else if (std::strcmp(argv[i], "--limit") == 0 && has_value) {
-            opt.max_frames = std::strtoull(argv[++i], nullptr, 10);
-        } else if (std::strcmp(argv[i], "--check-every") == 0 && has_value) {
-            opt.check_every = std::strtoull(argv[++i], nullptr, 10);
-        } else if (std::strcmp(argv[i], "--snapshot-every") == 0 && has_value) {
-            opt.snapshot_every = std::strtoull(argv[++i], nullptr, 10);
-        } else if (std::strcmp(argv[i], "--snapshot-csv") == 0 && has_value) {
-            csv_path = argv[++i];
-        } else if (std::strcmp(argv[i], "--depth") == 0 && has_value) {
-            levels = std::strtoull(argv[++i], nullptr, 10);
-        } else if (std::strcmp(argv[i], "--summary-csv") == 0 && has_value) {
-            summary_path = argv[++i];
-        } else if (std::strcmp(argv[i], "--top") == 0 && has_value) {
-            top = std::strtoull(argv[++i], nullptr, 10);
+        const std::string arg = argv[i];
+        const char* value = i + 1 < argc ? argv[i + 1] : nullptr;
+        // Options that take a value.
+        auto count = [&](std::uint64_t& dst, bool positive) {
+            const auto v = parse_count(value);
+            if (!v || (positive && *v == 0)) {
+                std::fprintf(stderr, "error: %s needs a %s number\n", arg.c_str(),
+                             positive ? "positive" : "whole");
+                return false;
+            }
+            dst = *v;
+            ++i;
+            return true;
+        };
+        auto text = [&](std::string& dst) {
+            if (value == nullptr) {
+                std::fprintf(stderr, "error: %s needs a value\n", arg.c_str());
+                return false;
+            }
+            dst = value;
+            ++i;
+            return true;
+        };
+        bool ok = true;
+        std::uint64_t n = 0;
+        std::string str;
+        if (arg == "--ticker") {
+            ok = text(str);
+            ticker_arg = str;
+        } else if (arg == "--all-symbols") {
+            cli.all_symbols = true;
+        } else if (arg == "--stop-at-open") {
+            cli.stop_at_open = true;
+        } else if (arg == "--strict") {
+            cli.strict = true;
+        } else if (arg == "--verbose" || arg == "-v") {
+            cli.verbose = true;
+        } else if (arg == "--limit") {
+            ok = count(cli.opt.max_frames, true);
+        } else if (arg == "--check-every") {
+            ok = count(cli.opt.check_every, false);
+        } else if (arg == "--snapshot-every") {
+            ok = count(cli.opt.snapshot_every, true);
+        } else if (arg == "--snapshot-times") {
+            ok = text(str);
+            if (ok) {
+                auto times = parse_times(str);
+                ok = times.has_value();
+                if (ok) cli.snapshot_times = std::move(*times);
+            }
+        } else if (arg == "--output" || arg == "--snapshot-csv") {
+            ok = text(cli.output_path);
+        } else if (arg == "--depth") {
+            ok = count(n, true);
+            cli.levels = static_cast<std::size_t>(n);
+        } else if (arg == "--summary-csv") {
+            ok = text(cli.summary_path);
+        } else if (arg == "--top") {
+            ok = count(n, false);
+            cli.top = static_cast<std::size_t>(n);
         } else {
-            usage(argv[0]);
+            std::fprintf(stderr, "error: unknown option %s\n", arg.c_str());
+            ok = false;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "run %s --help for the options\n", argv[0]);
             return 1;
         }
     }
-    if (all_symbols == ticker_arg.has_value()) {
-        std::fprintf(stderr, "error: give exactly one of --ticker SYMBOL or --all-symbols\n");
-        usage(argv[0]);
+
+    auto fail = [&](const char* message) {
+        std::fprintf(stderr, "error: %s\n", message);
         return 1;
+    };
+    if (cli.all_symbols == ticker_arg.has_value()) {
+        return fail("give exactly one of --ticker SYMBOL or --all-symbols");
     }
-    std::optional<std::string> ticker;
+    if (cli.all_symbols &&
+        (!cli.snapshot_times.empty() || cli.opt.snapshot_every != 0 || !cli.output_path.empty())) {
+        return fail("snapshots (--snapshot-times, --snapshot-every, --output) need --ticker");
+    }
+    if (cli.opt.snapshot_every != 0 && cli.output_path.empty()) {
+        return fail("--snapshot-every needs --output FILE");
+    }
+    if (!cli.output_path.empty() && cli.snapshot_times.empty() && cli.opt.snapshot_every == 0) {
+        return fail("--output writes snapshots: add --snapshot-times or --snapshot-every");
+    }
     if (ticker_arg) {
-        ticker = normalize_ticker(*ticker_arg);
-        if (!ticker) {
+        cli.ticker = normalize_ticker(*ticker_arg);
+        if (!cli.ticker) {
             std::fprintf(stderr,
                          "error: \"%s\" is not a valid ITCH symbol (1 to 8 printable ASCII "
                          "characters)\n",
@@ -443,12 +712,21 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    return std::nullopt;
+}
 
-    GzipFileSource source(path);
+}  // namespace
+
+int main(int argc, char** argv) {
+    Cli cli;
+    if (const auto code = parse_args(argc, argv, cli)) return *code;
+
+    // Streams the file: zlib inflates it in chunks as the replay reads, so memory use does not
+    // depend on the file's size.
+    GzipFileSource source(cli.path);
     if (!source.is_open()) {
         std::fprintf(stderr, "error: %s\n", source.error().c_str());
         return 1;
     }
-    return all_symbols ? run_all(path, source, opt, summary_path, top)
-                       : run_single(path, source, *ticker, opt, csv_path, levels, stop_at_open);
+    return cli.all_symbols ? run_all(cli, source) : run_single(cli, source);
 }

@@ -115,6 +115,8 @@ class StockFilter {
     // Back to the freshly constructed state (empty directory and books). replay() calls it first,
     // because stock locates are only valid for the trading day that assigned them.
     virtual void reset() = 0;
+    // Replay problems so far, over all books (see ReplayStats::problems).
+    virtual std::uint64_t problem_count() const = 0;
 };
 
 // Replays ONE ticker. The ticker is stored at construction and resolved to its stock locate when
@@ -134,6 +136,9 @@ class SingleStockFilter final : public StockFilter {
 
     // Called for every E and C that executed shares of a resting order.
     std::function<void(const Execution&)> execution_listener;
+    // Called for every message counted as a replay problem.
+    std::function<void(const BookProblem&)> problem_listener;
+    std::uint64_t problem_count() const override { return book_.stats().problems(); }
 
     const OrderBook& book() const { return book_.book(); }
     const ReplayStats& stats() const { return book_.stats(); }
@@ -175,6 +180,8 @@ class AllStocksFilter final : public StockFilter {
     void reset() override;
 
     std::function<void(const Execution&)> execution_listener;
+    std::function<void(const BookProblem&)> problem_listener;
+    std::uint64_t problem_count() const override { return problems_; }
 
     // The book for a symbol / locate, or nullptr if the stock is not in the directory.
     const ReplayEngine* find(std::string_view symbol) const;
@@ -209,7 +216,9 @@ class AllStocksFilter final : public StockFilter {
     std::vector<std::unique_ptr<ReplayEngine>> books_;  // indexed by stock locate, 65536 slots
     std::size_t symbol_count_ = 0;
     std::uint64_t unregistered_ = 0;
+    std::uint64_t problems_ = 0;
     PendingMessages pending_;
+    void apply(ReplayEngine& book, const Message& msg, MarketPhase phase);
 };
 
 }  // namespace ob::itch
