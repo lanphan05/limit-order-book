@@ -427,3 +427,30 @@ Write one entry per decision or optimization. Interviewers love this.
   for another stock they are dropped and counted. The buffer is bounded (1,000,000 messages by
   default); overflow is counted and makes the run's exit code nonzero. A locate that the
   directory already gives to another stock is skipped at once, never held.
+
+### 2026-12-16: Step 4.6: component responsibilities
+- **Target:** NASDAQ ITCH file -> Streaming Reader -> ITCH Parser -> Symbol Directory / Stock
+  Filter -> Replay Engine -> OrderBook, with Nasdaq-specific logic kept out of `OrderBook`.
+- **What already matched:** the reader (`itch_stream.hpp`), the parser (`itch.hpp`), the
+  directory (`symbol_directory.hpp`) and the book were separate, and `order_book.hpp` includes
+  only `types.hpp`: the `orderbook` library builds and its tests run without zlib or any ITCH
+  header.
+- **What was mixed, and the fix:** `itch_replay.hpp` held the filter, the per-stock engine,
+  the pending buffer, feed state and the driver in one 380-line file, under names that did not
+  say which role each played. Split by role, behaviour unchanged:
+  - `replay_engine.hpp/.cpp`: `ReplayEngine` (was `SymbolBook`), `ReplayStats`, `Execution`,
+    `to_ticks`. The **Adapter**: it adapts the ITCH message interface to the `OrderBook`
+    interface (A/F -> `add_resting`, E/C/X -> `reduce`, D -> `cancel`, U -> `replace`,
+    Price(4) -> ticks, order ref -> `OrderId`). It is a concrete class: there is one protocol, so
+    an abstract "feed adapter" interface would be an abstraction with a single implementation.
+  - `stock_filter.hpp/.cpp`: `StockFilter` (was `ReplaySink`), `SingleStockFilter` (was
+    `Replayer`), `AllStocksFilter` (was `MultiReplayer`), `FeedState`, `PendingMessages`. The
+    one interface kept (`StockFilter`) has two real implementations and lets `replay()` drive
+    either.
+  - `itch_replay.hpp/.cpp`: only `replay()`, the driver connecting reader -> parser -> filter.
+  - `normalize_ticker` moved next to `SymbolDirectory`; the shared `header_of` helper became the
+    parser's `message_header()`.
+  - `OrderBook` comments no longer describe its calls in ITCH terms; they point to
+    `ReplayEngine` for the mapping.
+- **Not changed:** no new layers or interfaces beyond the split; same tests (134) pass; the
+  real-file AAPL replay gives identical numbers.

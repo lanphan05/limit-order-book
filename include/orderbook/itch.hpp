@@ -241,4 +241,7 @@ const char* message_name(char type);
 // Decodes one message payload. On a non-Ok result `out` is left as std::monostate.
 DecodeResult decode(Bytes payload, Message& out);
 
+// The common header of a decoded message, or nullptr for std::monostate.
+const Header* message_header(const Message& m);
+
 }  // namespace ob::itch

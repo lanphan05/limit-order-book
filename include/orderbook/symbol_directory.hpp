@@ -71,4 +71,10 @@ class SymbolDirectory {
 
 const char* register_result_name(SymbolDirectory::RegisterResult r);
 
+// Normalises a ticker given by a user (e.g. on the command line) to the form normalize_symbol()
+// produces from an ITCH Stock field: surrounding spaces removed, letters upper-cased. Returns
+// nullopt if the result is empty, longer than the 8-character ITCH field, or contains a space or
+// a character that is not printable ASCII.
+std::optional<std::string> normalize_ticker(std::string_view input);
+
 }  // namespace ob::itch

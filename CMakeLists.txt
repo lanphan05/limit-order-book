@@ -29,8 +29,10 @@ add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp src/symbol_
 target_include_directories(itch PUBLIC include)
 target_link_libraries(itch PUBLIC ZLIB::ZLIB)
 
-# Stage 2: rebuild one stock's book from ITCH (passive inserts, reduces, deletes, replaces).
-add_library(itch_replay src/itch_replay.cpp)
+# Stage 2 pipeline: Stock Filter + Replay Engine (the ITCH -> OrderBook adapter) + driver.
+# Layering: orderbook (core) depends on nothing; itch (reader, parser, symbol directory) does
+# not know the book; only itch_replay links the two.
+add_library(itch_replay src/replay_engine.cpp src/stock_filter.cpp src/itch_replay.cpp)
 target_link_libraries(itch_replay PUBLIC itch orderbook)
 
 add_executable(ob_itch_replay apps/itch_replay.cpp)

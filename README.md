@@ -217,7 +217,9 @@ include/orderbook/itch.hpp        ITCH 5.0 message structs, big-endian reader, d
 include/orderbook/itch_stream.hpp Gzip/memory byte sources + BinaryFILE frame reader
 include/orderbook/itch_stats.hpp  One-pass counter: per-type counts, directory, ticker checks
 include/orderbook/symbol_directory.hpp  Ticker <-> stock locate for one trading day
-include/orderbook/itch_replay.hpp SymbolBook, Replayer (one ticker), MultiReplayer (all stocks)
+include/orderbook/stock_filter.hpp     Stock Filter: SingleStockFilter, AllStocksFilter, FeedState
+include/orderbook/replay_engine.hpp    Replay Engine: ITCH message -> OrderBook call (adapter)
+include/orderbook/itch_replay.hpp      replay(): drives reader -> parser -> filter -> engine
 src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
 apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)
@@ -231,6 +233,26 @@ tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)
 ```
+
+## Architecture
+
+```
+NASDAQ ITCH file -> Streaming Reader -> ITCH Parser -> Symbol Directory / Stock Filter -> Replay Engine -> OrderBook
+   (.gz)            itch_stream.hpp     itch.hpp       symbol_directory.hpp               replay_engine.hpp  order_book.hpp
+                                                       stock_filter.hpp
+```
+
+| Component | Responsibility | Knows ITCH? |
+| --- | --- | --- |
+| Streaming Reader (`GzipFileSource`, `FrameReader`) | bytes from disk, split into BinaryFILE frames, fixed memory | framing only |
+| ITCH Parser (`decode`) | binary message -> typed struct, bounds-checked | yes |
+| `SymbolDirectory` | ticker <-> stock locate for one trading day | yes |
+| Stock Filter (`SingleStockFilter`, `AllStocksFilter`) | market-wide messages first; route stock messages by locate; hold early ones | yes |
+| `ReplayEngine` | translate one stock's ITCH events into OrderBook calls (Adapter) | yes |
+| `OrderBook` | bid and ask state, price-time priority, live matching and passive replay calls | **no** |
+
+The CMake targets follow the same lines: `orderbook` depends on nothing, `itch` (reader,
+parser, directory) never sees the book, and only `itch_replay` links the two.
 
 ## Design (baseline)
 
