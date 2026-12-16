@@ -249,9 +249,7 @@ TEST(Replay, StreamReplayRunsChecksAndSnapshots) {
     ReplayOptions opt;
     opt.check_every = 1;
     opt.snapshot_every = 3;
-    opt.on_snapshot = [&](const Replayer& rp) {
-        snapshot_sizes.push_back(rp.book().order_count());
-    };
+    opt.on_snapshot = [&] { snapshot_sizes.push_back(r.book().order_count()); };
     const ReplayReport rep = replay(src, r, opt);
 
     EXPECT_EQ(rep.frames, 13u);
@@ -267,4 +265,149 @@ TEST(Replay, StreamReplayRunsChecksAndSnapshots) {
     EXPECT_EQ(r.stats().executed_shares_c_printable, 120u);
     EXPECT_EQ(r.stats().executed_shares_c_non_printable, 50u);
     EXPECT_EQ(r.stats().cancelled_shares, 50u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Symbol filtering
+// ---------------------------------------------------------------------------------------------
+
+TEST(Ticker, NormalizeTrimsUppercasesAndValidates) {
+    EXPECT_EQ(normalize_ticker("aapl"), "AAPL");
+    EXPECT_EQ(normalize_ticker("  MSFT "), "MSFT");
+    EXPECT_EQ(normalize_ticker("BRK A"), "BRK A");            // inner space kept
+    EXPECT_EQ(normalize_ticker("ABCDEFGH"), "ABCDEFGH");      // full 8-character field
+    EXPECT_FALSE(normalize_ticker("ABCDEFGHI").has_value());  // longer than the ITCH field
+    EXPECT_FALSE(normalize_ticker("").has_value());
+    EXPECT_FALSE(normalize_ticker("   ").has_value());
+    EXPECT_FALSE(normalize_ticker("AA\tPL").has_value());
+}
+
+TEST(Ticker, LocateComesFromTheFileNotAConstant) {
+    // AAPL is locate 13 in the Dec 2019 file; here it is 4242. Nothing may assume 13.
+    Replayer r("AAPL");
+    feed(r, {stock_directory(4242, "AAPL"), add_order(4242, 1, 'B', 100, "AAPL", 1'000'000),
+             add_order(13, 2, 'B', 100, "AAPL", 1'000'000)});  // locate 13 is not AAPL here
+    EXPECT_EQ(r.locate(), 4242u);
+    EXPECT_EQ(r.book().order_count(), 1u);
+    EXPECT_TRUE(r.book().contains(1));
+    EXPECT_EQ(r.other_stock_messages(), 1u);
+}
+
+TEST(Ticker, PaddedDirectorySymbolMatches) {
+    // stock_directory() pads to 8 with spaces; a 1-letter and an 8-letter symbol both resolve.
+    Replayer one("F");
+    Replayer eight("ABCDEFGH");
+    for (Replayer* r : {&one, &eight}) {
+        feed(*r, {stock_directory(1, "F"), stock_directory(2, "ABCDEFGH")});
+    }
+    EXPECT_EQ(one.locate(), 1u);
+    EXPECT_EQ(eight.locate(), 2u);
+}
+
+TEST(Ticker, OtherStocksNeverTouchTheBookEvenWithTheSameReference) {
+    // Refs are unique per day in real files; even if another stock reused one, it must not
+    // execute, cancel, delete or replace this stock's order.
+    Replayer r = aapl();
+    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000), executed(kMsft, 1, 50),
+             cancel(kMsft, 1, 10), replace(kMsft, 1, 2, 5, 1), del(kMsft, 1)});
+    EXPECT_EQ(r.book().find(1)->quantity, 100u);
+    EXPECT_EQ(r.stats().problems(), 0u);
+    EXPECT_EQ(r.other_stock_messages(), 4u);
+}
+
+TEST(Ticker, UnknownTickerLeavesAnEmptyBookAndNoLocate) {
+    Replayer r("ZZZZ");
+    feed(r, {stock_directory(kAapl, "AAPL"), add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});
+    EXPECT_FALSE(r.locate().has_value());
+    EXPECT_EQ(r.book().order_count(), 0u);
+    EXPECT_EQ(r.directory().size(), 1u);
+}
+
+TEST(Ticker, DirectorySuggestsSymbolsWithTheSamePrefix) {
+    Replayer r("AAPX");
+    feed(r, {stock_directory(1, "AAPL"), stock_directory(2, "AAL"), stock_directory(3, "MSFT"),
+             stock_directory(4, "A")});
+    EXPECT_EQ(r.directory().suggest("AAPX", 10), (std::vector<std::string>{"AAL", "AAPL"}));
+    EXPECT_EQ(r.directory().suggest("AAPX", 1), (std::vector<std::string>{"AAL"}));
+    EXPECT_TRUE(r.directory().suggest("QQQ", 10).empty());
+}
+
+TEST(Ticker, StopIfEndsTheReplayEarly) {
+    // The tool stops when the market opens without the ticker in the directory.
+    const auto data = frames({stock_directory(kAapl, "AAPL", 2), system_event('Q', 3),
+                              add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 4)});
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("ZZZZ");
+    ReplayOptions opt;
+    opt.stop_if = [&] { return !r.locate() && r.phase() != MarketPhase::PreMarket; };
+    const ReplayReport rep = replay(src, r, opt);
+    EXPECT_TRUE(rep.stopped_early);
+    EXPECT_EQ(rep.frames, 2u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// All symbols, one book each
+// ---------------------------------------------------------------------------------------------
+
+TEST(MultiReplay, EachStockGetsItsOwnBook) {
+    MultiReplayer m;
+    const std::vector<Msg> msgs = {
+        stock_directory(kAapl, "AAPL"),
+        stock_directory(kMsft, "MSFT"),
+        add_order(kAapl, 1, 'B', 100, "AAPL", 2'915'200),
+        add_order(kMsft, 2, 'S', 50, "MSFT", 1'575'000),
+        add_order(kMsft, 3, 'B', 70, "MSFT", 1'574'900),
+        executed(kAapl, 1, 40),
+        replace(kMsft, 2, 4, 60, 1'575'100),
+        del(kMsft, 3),
+    };
+    for (const Msg& msg : msgs) {
+        Message decoded;
+        ASSERT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), decoded).status,
+                  DecodeStatus::Ok);
+        m.on_message(decoded);
+    }
+    EXPECT_EQ(m.symbol_count(), 2u);
+    const SymbolBook* aapl_book = m.find("AAPL");
+    const SymbolBook* msft_book = m.find("MSFT");
+    ASSERT_NE(aapl_book, nullptr);
+    ASSERT_NE(msft_book, nullptr);
+    EXPECT_EQ(m.find(kAapl), aapl_book);
+    EXPECT_EQ(aapl_book->symbol(), "AAPL");
+    EXPECT_EQ(aapl_book->book().find(1)->quantity, 60u);
+    EXPECT_FALSE(aapl_book->book().contains(2));  // MSFT's orders live in MSFT's book only
+    EXPECT_EQ(msft_book->book().order_count(), 1u);
+    EXPECT_EQ(msft_book->book().best_ask(), 1'575'100);
+    EXPECT_FALSE(msft_book->book().best_bid().has_value());
+    EXPECT_EQ(m.find("GOOG"), nullptr);
+    std::string error;
+    EXPECT_TRUE(m.check_invariants(&error)) << error;
+
+    std::size_t visited = 0;
+    m.for_each([&](const SymbolBook& b) {
+        ++visited;
+        EXPECT_EQ(b.stats().problems(), 0u);
+    });
+    EXPECT_EQ(visited, 2u);
+}
+
+TEST(MultiReplay, MessagesForAnUnregisteredLocateAreCountedAndSkipped) {
+    MultiReplayer m;
+    const auto data = frames({
+        add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),  // before AAPL's directory entry
+        stock_directory(kAapl, "AAPL", 2),
+        stock_directory(kAapl, "DUPE", 2),  // second entry for the same locate: first wins
+        add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000, 3),
+        add_order(777, 3, 'S', 100, "ZZZZ", 1'000'000, 4),  // locate never registered
+    });
+    MemorySource src(Bytes(data.data(), data.size()));
+    ReplayOptions opt;
+    opt.check_every = 1;
+    const ReplayReport rep = replay(src, m, opt);
+    EXPECT_EQ(rep.applied_messages, 1u);
+    EXPECT_EQ(rep.invariant_failures, 0u);
+    EXPECT_EQ(m.unregistered_locate_messages(), 2u);
+    EXPECT_EQ(m.duplicate_locate_entries(), 1u);
+    EXPECT_EQ(m.find(kAapl)->symbol(), "AAPL");
+    EXPECT_EQ(m.find(kAapl)->book().order_count(), 1u);
 }

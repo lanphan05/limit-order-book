@@ -1,6 +1,7 @@
 #pragma once
 
-// Rebuilds one stock's order book from an ITCH 5.0 stream (stage 2).
+// Rebuilds order books from an ITCH 5.0 stream (stage 2): one ticker (Replayer) or every stock,
+// each in its own book (MultiReplayer).
 //
 // Each order-level message is applied to an ob::OrderBook in feed order:
 //
@@ -24,8 +25,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "orderbook/itch.hpp"
 #include "orderbook/itch_stats.hpp"
@@ -42,6 +46,7 @@ constexpr Price to_ticks(std::uint32_t price4) {
 // One execution of a resting order (E or C).
 struct Execution {
     std::uint64_t timestamp_ns = 0;
+    std::uint16_t stock_locate = 0;
     std::uint64_t order_ref = 0;
     std::uint64_t match_number = 0;
     Side side = Side::Buy;      // side of the resting order
@@ -56,7 +61,7 @@ struct Execution {
 enum class MarketPhase : std::uint8_t { PreMarket, RegularHours, PostMarket };
 
 struct ReplayStats {
-    // The selected ticker's messages, by type byte (whether or not they changed the book).
+    // This stock's messages, by type byte (whether or not they changed the book).
     TypeCounts messages{};
 
     std::uint64_t added_orders = 0;
@@ -77,7 +82,7 @@ struct ReplayStats {
     std::uint64_t duplicate_add_ref = 0;   // A/F for a ref already resting
     std::uint64_t invalid_add = 0;         // A/F/U with price 0 or zero shares
     std::uint64_t replace_ref_reused = 0;  // U whose new ref is already resting
-    std::uint64_t symbol_mismatch = 0;     // A/F whose stock field is not the ticker
+    std::uint64_t symbol_mismatch = 0;     // A/F whose Stock field disagrees with the directory
 
     // Book state after each applied message. Locked: best bid == best ask. Crossed: bid > ask.
     std::uint64_t locked[3] = {0, 0, 0};  // indexed by MarketPhase
@@ -91,45 +96,149 @@ struct ReplayStats {
     }
 };
 
-// Applies decoded messages, in the order given, to the book of one ticker.
-class Replayer {
+// Normalises a ticker given by a user (e.g. on the command line) to the form trim_symbol()
+// produces from an ITCH Stock field: surrounding spaces removed, letters upper-cased. Returns
+// nullopt if the result is empty, longer than the 8-character ITCH field, or contains a
+// character that is not printable ASCII.
+std::optional<std::string> normalize_ticker(std::string_view input);
+
+// The order book of one stock and the counters of what was applied to it. It applies messages
+// it is given; choosing which messages belong to the stock is the caller's job (by stock
+// locate, see Replayer and MultiReplayer).
+class SymbolBook {
   public:
-    explicit Replayer(std::string ticker);
+    SymbolBook(std::string symbol, std::uint16_t locate)
+        : symbol_(std::move(symbol)), locate_(locate) {}
 
-    // Feeds the next decoded message from the stream. Messages for other stocks are skipped
-    // (but Stock Directory and System Event messages are always read). Returns true if the
-    // message belonged to the ticker.
-    bool on_message(const Message& msg);
-
-    // Called for every E and C that executed shares of a resting order.
-    std::function<void(const Execution&)> execution_listener;
+    // Applies one message of this stock: A/F/E/C/X/D/U change the book, anything else (trades,
+    // halts, ...) is only counted. `phase` labels locked/crossed counts. `listener` (may be
+    // null) is called for every E and C that executed shares.
+    void apply(const Message& msg, MarketPhase phase,
+               const std::function<void(const Execution&)>* listener);
 
     const OrderBook& book() const { return book_; }
     const ReplayStats& stats() const { return stats_; }
-    const StockDirectoryIndex& directory() const { return directory_; }
-    const std::string& ticker() const { return ticker_; }
-    std::optional<std::uint16_t> locate() const { return locate_; }
-    MarketPhase phase() const { return phase_; }
-    std::uint64_t last_timestamp_ns() const { return last_ts_; }
+    const std::string& symbol() const { return symbol_; }
+    std::uint16_t locate() const { return locate_; }
+    void set_locate(std::uint16_t locate) { locate_ = locate; }
 
   private:
     void on_add(const AddOrder& a);
     void on_execution(const Header& h, std::uint64_t ref, Quantity shares, std::uint64_t match,
-                      bool with_price, bool printable, std::uint32_t price4);
+                      bool with_price, bool printable, std::uint32_t price4,
+                      const std::function<void(const Execution&)>* listener);
     void on_cancel(const OrderCancel& x);
     void on_delete(const OrderDelete& d);
     void on_replace(const OrderReplace& u);
     // Applies a reduce and records its problems. Returns true if shares were removed.
     bool reduce(std::uint64_t ref, Quantity shares);
-    void check_top_of_book(std::uint64_t ts);
+    void check_top_of_book(std::uint64_t ts, MarketPhase phase);
 
-    std::string ticker_;
-    std::optional<std::uint16_t> locate_;
-    StockDirectoryIndex directory_;
+    std::string symbol_;
+    std::uint16_t locate_;
     OrderBook book_;
     ReplayStats stats_;
+};
+
+// Feed-wide state every replayer tracks: the Stock Directory (symbol <-> locate), the market
+// phase from System Events and the latest timestamp.
+class FeedState {
+  public:
+    // Handles market-wide messages. Returns the Stock Directory message if `msg` is one (after
+    // registering it), so the caller can react to it; nullptr otherwise.
+    const StockDirectory* observe(const Message& msg);
+
+    const StockDirectoryIndex& directory() const { return directory_; }
+    MarketPhase phase() const { return phase_; }
+    std::uint64_t last_timestamp_ns() const { return last_ts_; }
+    bool market_opened() const { return phase_ != MarketPhase::PreMarket; }
+
+  private:
+    StockDirectoryIndex directory_;
     MarketPhase phase_ = MarketPhase::PreMarket;
     std::uint64_t last_ts_ = 0;
+};
+
+// What replay() drives.
+class ReplaySink {
+  public:
+    virtual ~ReplaySink() = default;
+    // Feeds the next decoded message. Returns true if it was applied to (or counted by) a book.
+    virtual bool on_message(const Message& msg) = 0;
+    // Runs OrderBook::check_invariants on every book. False and the first error on failure.
+    virtual bool check_invariants(std::string* error) const = 0;
+};
+
+// Replays ONE ticker. The ticker is resolved to its stock locate from the Stock Directory ('R')
+// messages of the file itself (never hard-coded). Only messages with that locate touch the book;
+// messages before the ticker's directory entry, and all other stocks, are skipped.
+class Replayer final : public ReplaySink {
+  public:
+    // `ticker` must already be normalised (see normalize_ticker).
+    explicit Replayer(std::string ticker);
+
+    bool on_message(const Message& msg) override;
+    bool check_invariants(std::string* error) const override;
+
+    // Called for every E and C that executed shares of a resting order.
+    std::function<void(const Execution&)> execution_listener;
+
+    const OrderBook& book() const { return book_.book(); }
+    const ReplayStats& stats() const { return book_.stats(); }
+    const StockDirectoryIndex& directory() const { return feed_.directory(); }
+    const std::string& ticker() const { return book_.symbol(); }
+    // The ticker's stock locate, once its Stock Directory message has been seen.
+    std::optional<std::uint16_t> locate() const { return locate_; }
+    MarketPhase phase() const { return feed_.phase(); }
+    std::uint64_t last_timestamp_ns() const { return feed_.last_timestamp_ns(); }
+    // Messages for other stocks that were skipped.
+    std::uint64_t other_stock_messages() const { return other_stock_messages_; }
+
+  private:
+    FeedState feed_;
+    SymbolBook book_;
+    std::optional<std::uint16_t> locate_;
+    std::uint64_t other_stock_messages_ = 0;
+};
+
+// Replays EVERY stock, each into its own independent book, keyed by stock locate. A book is
+// created when the stock's Stock Directory message arrives; dispatch is a direct array index
+// (locate is 16-bit), so there is no per-message hash or symbol lookup.
+class MultiReplayer final : public ReplaySink {
+  public:
+    MultiReplayer();
+
+    bool on_message(const Message& msg) override;
+    bool check_invariants(std::string* error) const override;
+
+    std::function<void(const Execution&)> execution_listener;
+
+    // The book for a symbol / locate, or nullptr if the stock is not in the directory.
+    const SymbolBook* find(std::string_view symbol) const;
+    const SymbolBook* find(std::uint16_t locate) const { return books_[locate].get(); }
+
+    // Calls f(const SymbolBook&) for every stock, in locate order.
+    template <typename F>
+    void for_each(F&& f) const {
+        for (const auto& b : books_) {
+            if (b) f(*b);
+        }
+    }
+
+    std::size_t symbol_count() const { return symbol_count_; }
+    const StockDirectoryIndex& directory() const { return feed_.directory(); }
+    MarketPhase phase() const { return feed_.phase(); }
+    std::uint64_t last_timestamp_ns() const { return feed_.last_timestamp_ns(); }
+    // Stock messages whose locate had no Stock Directory entry yet (skipped).
+    std::uint64_t unregistered_locate_messages() const { return unregistered_; }
+    std::uint64_t duplicate_locate_entries() const { return duplicate_locate_; }
+
+  private:
+    FeedState feed_;
+    std::vector<std::unique_ptr<SymbolBook>> books_;  // indexed by stock locate, 65536 slots
+    std::size_t symbol_count_ = 0;
+    std::uint64_t unregistered_ = 0;
+    std::uint64_t duplicate_locate_ = 0;
 };
 
 struct ReplayOptions {
@@ -138,7 +247,9 @@ struct ReplayOptions {
                                     // (and once at the end); 0 = only at the end
     // Called after every `snapshot_every` applied messages (0 = never).
     std::uint64_t snapshot_every = 0;
-    std::function<void(const Replayer&)> on_snapshot;
+    std::function<void()> on_snapshot;
+    // Checked after every frame; replay stops early (stopped_early) when it returns true.
+    std::function<bool()> stop_if;
 };
 
 struct ReplayReport {
@@ -147,6 +258,7 @@ struct ReplayReport {
     FrameStatus final_status = FrameStatus::EndOfStream;
     std::string source_error;
     bool stopped_at_limit = false;
+    bool stopped_early = false;  // ReplayOptions::stop_if returned true
 
     std::uint64_t applied_messages = 0;
     std::uint64_t invariant_checks = 0;
@@ -154,7 +266,7 @@ struct ReplayReport {
     std::string first_invariant_error;
 };
 
-// Reads `source` in order and feeds every decoded message to `replayer`.
-ReplayReport replay(ByteSource& source, Replayer& replayer, const ReplayOptions& options);
+// Reads `source` in order and feeds every decoded message to `sink`.
+ReplayReport replay(ByteSource& source, ReplaySink& sink, const ReplayOptions& options);
 
 }  // namespace ob::itch

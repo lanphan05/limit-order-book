@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "orderbook/itch.hpp"
 #include "orderbook/itch_stream.hpp"
@@ -32,6 +33,9 @@ class StockDirectoryIndex {
     bool add(const StockDirectory& d);
     std::optional<std::uint16_t> locate(std::string_view symbol) const;
     std::size_t size() const { return by_symbol_.size(); }
+    // Up to `max` known symbols that start with the first two characters of `symbol` (one if it
+    // is a single character), sorted. Used to suggest a ticker when one is not found.
+    std::vector<std::string> suggest(std::string_view symbol, std::size_t max) const;
 
   private:
     std::unordered_map<std::string, std::uint16_t> by_symbol_;

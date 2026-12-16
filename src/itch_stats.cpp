@@ -1,5 +1,6 @@
 #include "orderbook/itch_stats.hpp"
 
+#include <algorithm>
 #include <numeric>
 #include <type_traits>
 #include <variant>
@@ -14,6 +15,19 @@ std::optional<std::uint16_t> StockDirectoryIndex::locate(std::string_view symbol
     const auto it = by_symbol_.find(std::string(symbol));
     if (it == by_symbol_.end()) return std::nullopt;
     return it->second;
+}
+
+std::vector<std::string> StockDirectoryIndex::suggest(std::string_view symbol,
+                                                     std::size_t max) const {
+    const std::string_view prefix = symbol.substr(0, std::min<std::size_t>(symbol.size(), 2));
+    std::vector<std::string> out;
+    if (prefix.empty()) return out;
+    for (const auto& [known, locate] : by_symbol_) {
+        if (std::string_view(known).substr(0, prefix.size()) == prefix) out.push_back(known);
+    }
+    std::sort(out.begin(), out.end());
+    if (out.size() > max) out.resize(max);
+    return out;
 }
 
 std::uint64_t ScanReport::total(const TypeCounts& c) const {
