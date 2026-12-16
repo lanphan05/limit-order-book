@@ -1,5 +1,8 @@
 #include "orderbook/itch.hpp"
 
+#include <type_traits>
+#include <variant>
+
 namespace ob::itch {
 
 namespace {
@@ -104,6 +107,18 @@ const char* symbol_status_name(SymbolStatus s) {
             return "invalid character";
     }
     return "?";
+}
+
+const Header* message_header(const Message& m) {
+    return std::visit(
+        [](const auto& msg) -> const Header* {
+            if constexpr (std::is_same_v<std::decay_t<decltype(msg)>, std::monostate>) {
+                return nullptr;
+            } else {
+                return &msg.header;
+            }
+        },
+        m);
 }
 
 std::optional<std::size_t> message_length(char type) {

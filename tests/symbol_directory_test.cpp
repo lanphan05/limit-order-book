@@ -114,7 +114,7 @@ TEST(SymbolDirectory, ReplayResetsTheDirectoryForEachDay) {
     const auto day2 = frames({stock_directory(13, "AAL", 1), stock_directory(14, "AAPL", 1),
                               add_order(14, 7, 'S', 50, "AAPL", 1'000'100, 2),
                               add_order(13, 8, 'B', 10, "AAL", 500'000, 2)});
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     MemorySource s1(Bytes(day1.data(), day1.size()));
     replay(s1, r, ReplayOptions{});
     EXPECT_EQ(r.locate(), 13u);
@@ -128,7 +128,7 @@ TEST(SymbolDirectory, ReplayResetsTheDirectoryForEachDay) {
     EXPECT_FALSE(r.book().contains(8));  // locate 13 is AAL today, not AAPL
     EXPECT_EQ(r.directory().symbol(13), "AAL");
 
-    MultiReplayer m;
+    AllStocksFilter m;
     MemorySource m1(Bytes(day1.data(), day1.size()));
     replay(m1, m, ReplayOptions{});
     MemorySource m2(Bytes(day2.data(), day2.size()));
@@ -140,7 +140,7 @@ TEST(SymbolDirectory, ReplayResetsTheDirectoryForEachDay) {
 }
 
 TEST(SymbolDirectory, ConflictingDirectoryEntryNeverCreatesABook) {
-    MultiReplayer m;
+    AllStocksFilter m;
     const auto data =
         frames({stock_directory(13, "AAPL", 1), stock_directory(13, "NVDA", 1),
                 stock_directory(20, "AAPL", 1), add_order(13, 1, 'B', 100, "AAPL", 1'000'000, 2),

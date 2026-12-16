@@ -40,16 +40,18 @@ class OrderBook {
     //     (same validation rule as add_limit).
     //   - same price, same quantity: no-op, no trades.
     //   - same price, smaller quantity: edited in place; keeps its FIFO time priority
-    //     (ITCH/NASDAQ behaviour). No trades.
+    //     (exchange behaviour, e.g. Nasdaq). No trades.
     //   - price change or quantity increase: cancel + add_limit with the same id and side.
     //     The order loses time priority (joins the back of its new level) and may match
     //     immediately as a taker if the new price crosses the spread.
     std::vector<Trade> modify(OrderId id, Price new_price, Quantity new_quantity);
 
-    // --- Historical replay (ITCH) -------------------------------------------------------------
-    // Replay applies events that already happened at the exchange. These calls never enter the
-    // matching engine (match()), never produce trades and never move an order ahead of another.
-    // Every rejection leaves the book unchanged and says why.
+    // --- Historical replay -------------------------------------------------------------------
+    // For feeds that report events that already happened at an exchange. This class stays
+    // protocol-neutral: the mapping from a specific feed (Nasdaq ITCH) to these calls lives in
+    // ob::itch::ReplayEngine, never here. These calls never enter the matching engine (match()),
+    // never produce trades and never move an order ahead of another. Every rejection leaves the
+    // book unchanged and says why.
 
     enum class ReplayResult : std::uint8_t {
         Ok,               // applied; the order is resting
@@ -61,17 +63,17 @@ class OrderBook {
         QuantityTooLarge  // reduce only: more than the order has left
     };
 
-    // Passive insertion (ITCH A/F): appends the order to the back of its price level without
-    // matching. The book may end up locked or crossed; the caller reports that.
-    // Rejects: InvalidPrice, ZeroQuantity, DuplicateId.
+    // Passive insertion (an order was added): appends the order to the back of its price level
+    // without matching. The book may end up locked or crossed; the caller reports that. Rejects:
+    // InvalidPrice, ZeroQuantity, DuplicateId.
     ReplayResult add_resting(OrderId id, Side side, Price price, Quantity quantity);
 
-    // Removes `quantity` shares from a resting order (ITCH E/C executions, X partial cancel).
+    // Removes `quantity` shares from a resting order (an execution or a partial cancel).
     // The order keeps its FIFO position. At zero the order, and its level if now empty, is
     // removed (Removed). Rejects: ZeroQuantity, UnknownId, QuantityTooLarge.
     ReplayResult reduce(OrderId id, Quantity quantity);
 
-    // Cancel-replace (ITCH U): the order `old_id` is re-keyed to `new_id` and given a new price
+    // Cancel-replace: the order `old_id` is re-keyed to `new_id` and given a new price
     // and quantity on the same side. It moves to the back of its (new) level and so loses time
     // priority, even at an unchanged price. The list node and index entry are reused, so no
     // allocation happens unless the new price opens a new level.
@@ -79,7 +81,7 @@ class OrderBook {
     // different from old_id).
     ReplayResult replace(OrderId old_id, OrderId new_id, Price new_price, Quantity new_quantity);
 
-    // Full deletion (ITCH D) is cancel(id) above: one operation, not two names for it.
+    // Full deletion is cancel(id) above: one operation, not two names for it.
 
     // The resting order with this id, or nullptr. No copy. The pointer is valid until the next
     // call that changes the book.

@@ -72,7 +72,7 @@ struct FileCloser {
 };
 using File = std::unique_ptr<std::FILE, FileCloser>;
 
-void write_snapshot(std::FILE* out, const Replayer& r, std::size_t levels,
+void write_snapshot(std::FILE* out, const SingleStockFilter& r, std::size_t levels,
                     std::vector<ob::OrderBook::LevelSummary>& buf) {
     const auto ts = r.last_timestamp_ns();
     for (const ob::Side side : {ob::Side::Buy, ob::Side::Sell}) {
@@ -110,7 +110,7 @@ constexpr int kRegular = static_cast<int>(MarketPhase::RegularHours);
 
 // The requested ticker never got a Stock Directory entry. Say why the search ended, so a missing
 // symbol is never confused with a file that ended early. Returns the exit code.
-int report_unresolved(const std::string& ticker, const Replayer& replayer,
+int report_unresolved(const std::string& ticker, const SingleStockFilter& replayer,
                       const ReplayReport& rep) {
     const std::size_t known = replayer.directory().size();
     int code = 3;
@@ -157,7 +157,7 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
     // The ticker is stored as given (normalised) and resolved to its stock locate when its
     // Stock Directory message arrives; from then on every message is matched by that cached
     // 16-bit locate, never by string.
-    Replayer replayer(ticker);
+    SingleStockFilter replayer(ticker);
     // A ticker is only reported missing once no more directory messages can arrive: at the end
     // of the feed. Directory messages normally all precede the open, but a stock listed during
     // the day gets its entry later, so stopping at the open is opt-in (--stop-at-open).
@@ -274,7 +274,7 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
 // ------------------------------------------------------------------------------------------
 int run_all(const std::string& path, ByteSource& source, const ReplayOptions& opt,
             const std::string& summary_path, std::size_t top) {
-    MultiReplayer multi;
+    AllStocksFilter multi;
     const auto t0 = std::chrono::steady_clock::now();
     const ReplayReport rep = replay(source, multi, opt);
     const double secs =
@@ -295,11 +295,11 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
     std::uint64_t books_with_problems = 0, books_crossed_regular = 0, books_left_open = 0;
     std::uint64_t orders_left = 0;
     struct Row {
-        const SymbolBook* book;
+        const ReplayEngine* book;
         std::uint64_t messages;
     };
     std::vector<Row> rows;
-    multi.for_each([&](const SymbolBook& b) {
+    multi.for_each([&](const ReplayEngine& b) {
         const ReplayStats& s = b.stats();
         for (std::size_t t = 0; t < s.messages.size(); ++t) sum.messages[t] += s.messages[t];
         sum.added_orders += s.added_orders;
@@ -350,7 +350,7 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
     std::printf("\nBusiest %zu symbols\n  %-8s %6s %12s %10s %10s\n", std::min(top, rows.size()),
                 "symbol", "locate", "messages", "problems", "resting");
     for (std::size_t i = 0; i < std::min(top, rows.size()); ++i) {
-        const SymbolBook& b = *rows[i].book;
+        const ReplayEngine& b = *rows[i].book;
         std::printf("  %-8s %6u %12" PRIu64 " %10" PRIu64 " %10zu\n", b.symbol().c_str(),
                     b.locate(), rows[i].messages, b.stats().problems(), b.book().order_count());
     }
@@ -364,7 +364,7 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
         std::fprintf(out.get(),
                      "symbol,locate,messages,adds,unknown_ref,over_reduction,duplicate_add,"
                      "locked_regular,crossed_regular,resting_orders,best_bid,best_ask\n");
-        multi.for_each([&](const SymbolBook& b) {
+        multi.for_each([&](const ReplayEngine& b) {
             const ReplayStats& s = b.stats();
             const auto bid = b.book().best_bid();
             const auto ask = b.book().best_ask();

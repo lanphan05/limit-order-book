@@ -24,7 +24,7 @@ constexpr std::uint16_t kAapl = 13;
 constexpr std::uint16_t kMsft = 14;
 
 // Decodes each fixture and feeds it to the replayer, in order.
-void feed(Replayer& r, const std::vector<Msg>& msgs) {
+void feed(SingleStockFilter& r, const std::vector<Msg>& msgs) {
     for (const Msg& m : msgs) {
         Message decoded;
         ASSERT_EQ(decode(Bytes(m.bytes.data(), m.bytes.size()), decoded).status, DecodeStatus::Ok);
@@ -33,8 +33,8 @@ void feed(Replayer& r, const std::vector<Msg>& msgs) {
 }
 
 // A replayer for AAPL that has already seen the Stock Directory.
-Replayer aapl() {
-    Replayer r("AAPL");
+SingleStockFilter aapl() {
+    SingleStockFilter r("AAPL");
     feed(r, {stock_directory(kMsft, "MSFT"), stock_directory(kAapl, "AAPL")});
     return r;
 }
@@ -42,14 +42,14 @@ Replayer aapl() {
 }  // namespace
 
 TEST(Replay, StockDirectoryRegistersSymbolsAndSelectsTheTicker) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     EXPECT_EQ(r.locate(), kAapl);
     EXPECT_EQ(r.directory().size(), 2u);
     EXPECT_EQ(r.directory().locate("MSFT"), kMsft);
 }
 
 TEST(Replay, MessagesBeforeTheDirectoryAreHeldAndOtherStocksIgnored) {
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});  // locate not known yet: held
     EXPECT_EQ(r.pending().held(), 1u);
     EXPECT_EQ(r.book().order_count(), 0u);
@@ -63,7 +63,7 @@ TEST(Replay, MessagesBeforeTheDirectoryAreHeldAndOtherStocksIgnored) {
 }
 
 TEST(Replay, AddAndAddWithMpidInsertPassivelyWithIntegerPrices) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 100, 'B', 500, "AAPL", 2'915'200),
              add_order_mpid(kAapl, 101, 'S', 200, "AAPL", 2'915'300, "GSCO")});
     EXPECT_EQ(r.book().best_bid(), 2'915'200);  // $291.52 in Price(4) = 2,915,200 ticks
@@ -78,7 +78,7 @@ TEST(Replay, AddAndAddWithMpidInsertPassivelyWithIntegerPrices) {
 }
 
 TEST(Replay, CrossingAddDoesNotGenerateArtificialMatches) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000),
              add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'100)});  // bid above ask
     EXPECT_EQ(r.book().order_count(), 2u);                        // both rest: no fill was invented
@@ -87,7 +87,7 @@ TEST(Replay, CrossingAddDoesNotGenerateArtificialMatches) {
 }
 
 TEST(Replay, ExecutionReducesAtTheRestingPriceAndKeepsPriority) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     std::vector<Execution> fills;
     r.execution_listener = [&](const Execution& e) { fills.push_back(e); };
     feed(r, {add_order(kAapl, 1, 'S', 300, "AAPL", 1'000'000),
@@ -109,7 +109,7 @@ TEST(Replay, ExecutionReducesAtTheRestingPriceAndKeepsPriority) {
 }
 
 TEST(Replay, ExecutionWithPriceKeepsTheExecutionPriceSeparate) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     std::vector<Execution> fills;
     r.execution_listener = [&](const Execution& e) { fills.push_back(e); };
     feed(r, {add_order(kAapl, 1, 'B', 300, "AAPL", 1'000'000),
@@ -131,7 +131,7 @@ TEST(Replay, ExecutionWithPriceKeepsTheExecutionPriceSeparate) {
 }
 
 TEST(Replay, FullyExecutedOrderIsRemoved) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000), executed(kAapl, 1, 60),
              executed_with_price(kAapl, 1, 40, 'Y', 1'000'100)});
     EXPECT_FALSE(r.book().contains(1));
@@ -140,7 +140,7 @@ TEST(Replay, FullyExecutedOrderIsRemoved) {
 }
 
 TEST(Replay, PartialCancelThenFullCancelThenDelete) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000),
              add_order(kAapl, 2, 'S', 100, "AAPL", 1'000'100), cancel(kAapl, 1, 30)});
     EXPECT_EQ(r.book().find(1)->quantity, 70u);
@@ -154,7 +154,7 @@ TEST(Replay, PartialCancelThenFullCancelThenDelete) {
 }
 
 TEST(Replay, ReplaceInheritsSideTakesNewRefPriceSizeAndLosesPriority) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000),
              add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'100),
              // Replace order 2 at order 1's price: it must queue behind order 1.
@@ -181,7 +181,7 @@ TEST(Replay, ReplaceInheritsSideTakesNewRefPriceSizeAndLosesPriority) {
 }
 
 TEST(Replay, ReplaceEvenAtTheSamePriceLosesPriority) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r,
          {add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000),
           add_order(kAapl, 2, 'S', 100, "AAPL", 1'000'000), replace(kAapl, 1, 10, 100, 1'000'000)});
@@ -192,7 +192,7 @@ TEST(Replay, ReplaceEvenAtTheSamePriceLosesPriority) {
 }
 
 TEST(Replay, BadReferencesAreCountedAndLeaveTheBookUnchanged) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000),
              add_order(kAapl, 1, 'S', 50, "AAPL", 1'000'500),  // duplicate ref
              executed(kAapl, 2, 10),                           // unknown ref
@@ -212,14 +212,14 @@ TEST(Replay, BadReferencesAreCountedAndLeaveTheBookUnchanged) {
 
 TEST(Replay, FeedOrderMatters) {
     // A delete that arrives before its add is an unknown ref; the add then rests normally.
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {del(kAapl, 1), add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});
     EXPECT_EQ(r.stats().unknown_ref, 1u);
     EXPECT_TRUE(r.book().contains(1));
 }
 
 TEST(Replay, LockedAndCrossedAreSplitByMarketPhase) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000),
              add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000),  // locked, pre-market
              system_event('Q'), del(kAapl, 2),
@@ -249,7 +249,7 @@ TEST(Replay, StreamReplayRunsChecksAndSnapshots) {
         del(kAapl, 101, 11),
     });
     MemorySource src(Bytes(data.data(), data.size()), /*max_chunk=*/7);
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     std::vector<std::size_t> snapshot_sizes;
     ReplayOptions opt;
     opt.check_every = 1;
@@ -290,7 +290,7 @@ TEST(Ticker, NormalizeTrimsUppercasesAndValidates) {
 
 TEST(Ticker, LocateComesFromTheFileNotAConstant) {
     // AAPL is locate 13 in the Dec 2019 file; here it is 4242. Nothing may assume 13.
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     feed(r, {stock_directory(4242, "AAPL"), add_order(4242, 1, 'B', 100, "AAPL", 1'000'000),
              add_order(13, 2, 'B', 100, "AAPL", 1'000'000)});  // locate 13 is not AAPL here
     EXPECT_EQ(r.locate(), 4242u);
@@ -301,9 +301,9 @@ TEST(Ticker, LocateComesFromTheFileNotAConstant) {
 
 TEST(Ticker, PaddedDirectorySymbolMatches) {
     // stock_directory() pads to 8 with spaces; a 1-letter and an 8-letter symbol both resolve.
-    Replayer one("F");
-    Replayer eight("ABCDEFGH");
-    for (Replayer* r : {&one, &eight}) {
+    SingleStockFilter one("F");
+    SingleStockFilter eight("ABCDEFGH");
+    for (SingleStockFilter* r : {&one, &eight}) {
         feed(*r, {stock_directory(1, "F"), stock_directory(2, "ABCDEFGH")});
     }
     EXPECT_EQ(one.locate(), 1u);
@@ -313,7 +313,7 @@ TEST(Ticker, PaddedDirectorySymbolMatches) {
 TEST(Ticker, OtherStocksNeverTouchTheBookEvenWithTheSameReference) {
     // Refs are unique per day in real files; even if another stock reused one, it must not
     // execute, cancel, delete or replace this stock's order.
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000), executed(kMsft, 1, 50),
              cancel(kMsft, 1, 10), replace(kMsft, 1, 2, 5, 1), del(kMsft, 1)});
     EXPECT_EQ(r.book().find(1)->quantity, 100u);
@@ -322,7 +322,7 @@ TEST(Ticker, OtherStocksNeverTouchTheBookEvenWithTheSameReference) {
 }
 
 TEST(Ticker, UnknownTickerLeavesAnEmptyBookAndNoLocate) {
-    Replayer r("ZZZZ");
+    SingleStockFilter r("ZZZZ");
     feed(r, {stock_directory(kAapl, "AAPL"), add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});
     EXPECT_FALSE(r.locate().has_value());
     EXPECT_EQ(r.book().order_count(), 0u);
@@ -330,7 +330,7 @@ TEST(Ticker, UnknownTickerLeavesAnEmptyBookAndNoLocate) {
 }
 
 TEST(Ticker, DirectorySuggestsSymbolsWithTheSamePrefix) {
-    Replayer r("AAPX");
+    SingleStockFilter r("AAPX");
     feed(r, {stock_directory(1, "AAPL"), stock_directory(2, "AAL"), stock_directory(3, "MSFT"),
              stock_directory(4, "A")});
     EXPECT_EQ(r.directory().suggest("AAPX", 10), (std::vector<std::string>{"AAL", "AAPL"}));
@@ -343,7 +343,7 @@ TEST(Ticker, StopIfEndsTheReplayEarly) {
     const auto data = frames({stock_directory(kAapl, "AAPL", 2), system_event('Q', 3),
                               add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 4)});
     MemorySource src(Bytes(data.data(), data.size()));
-    Replayer r("ZZZZ");
+    SingleStockFilter r("ZZZZ");
     ReplayOptions opt;
     opt.stop_if = [&] { return !r.locate() && r.phase() != MarketPhase::PreMarket; };
     const ReplayReport rep = replay(src, r, opt);
@@ -356,7 +356,7 @@ TEST(Ticker, StopIfEndsTheReplayEarly) {
 // ---------------------------------------------------------------------------------------------
 
 TEST(MultiReplay, EachStockGetsItsOwnBook) {
-    MultiReplayer m;
+    AllStocksFilter m;
     const std::vector<Msg> msgs = {
         stock_directory(kAapl, "AAPL"),
         stock_directory(kMsft, "MSFT"),
@@ -374,8 +374,8 @@ TEST(MultiReplay, EachStockGetsItsOwnBook) {
         m.on_message(decoded);
     }
     EXPECT_EQ(m.symbol_count(), 2u);
-    const SymbolBook* aapl_book = m.find("AAPL");
-    const SymbolBook* msft_book = m.find("MSFT");
+    const ReplayEngine* aapl_book = m.find("AAPL");
+    const ReplayEngine* msft_book = m.find("MSFT");
     ASSERT_NE(aapl_book, nullptr);
     ASSERT_NE(msft_book, nullptr);
     EXPECT_EQ(m.find(kAapl), aapl_book);
@@ -390,7 +390,7 @@ TEST(MultiReplay, EachStockGetsItsOwnBook) {
     EXPECT_TRUE(m.check_invariants(&error)) << error;
 
     std::size_t visited = 0;
-    m.for_each([&](const SymbolBook& b) {
+    m.for_each([&](const ReplayEngine& b) {
         ++visited;
         EXPECT_EQ(b.stats().problems(), 0u);
     });
@@ -398,7 +398,7 @@ TEST(MultiReplay, EachStockGetsItsOwnBook) {
 }
 
 TEST(MultiReplay, MessagesForAnUnregisteredLocateAreHeldUntilTheirEntryArrives) {
-    MultiReplayer m;
+    AllStocksFilter m;
     const auto data = frames({
         add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),  // before AAPL's directory entry
         stock_directory(kAapl, "AAPL", 2),
@@ -435,7 +435,7 @@ TEST(Ticker, StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded) {
     EXPECT_EQ(d->header.stock_locate, 5291u);
     EXPECT_EQ(trim_symbol(d->stock), "MSFT");
 
-    Replayer r("MSFT");
+    SingleStockFilter r("MSFT");
     r.on_message(decoded);
     EXPECT_EQ(r.locate(), 5291u);
 }
@@ -515,12 +515,12 @@ TEST(Symbol, DirectoryLookupIgnoresPaddingAndRejectsInvalidEntries) {
 }
 
 TEST(Symbol, ReplayersSkipDirectoryEntriesWithInvalidSymbols) {
-    Replayer one("AAPL");
+    SingleStockFilter one("AAPL");
     feed(one, {stock_directory(1, ""), stock_directory(kAapl, "AAPL")});
     EXPECT_EQ(one.invalid_directory_symbols(), 1u);
     EXPECT_EQ(one.locate(), kAapl);
 
-    MultiReplayer all;
+    AllStocksFilter all;
     for (const Msg& msg : {stock_directory(1, ""), stock_directory(2, " BAD"),
                            stock_directory(kAapl, "AAPL"), add_order(1, 9, 'B', 1, "", 100)}) {
         Message d;
@@ -549,7 +549,7 @@ TEST(Resolve, TickerListedAfterTheOpenIsStillResolved) {
         add_order(900, 2, 'B', 100, "NEWCO", 1'000'000, 5),
     });
     MemorySource src(Bytes(data.data(), data.size()));
-    Replayer r("NEWCO");
+    SingleStockFilter r("NEWCO");
     const ReplayReport rep = replay(src, r, ReplayOptions{});
     EXPECT_FALSE(rep.stopped_early);
     ASSERT_EQ(r.locate(), 900u);
@@ -564,7 +564,7 @@ TEST(Resolve, MissingTickerIsOnlyKnownAtTheEndOfTheFeed) {
         frames({stock_directory(kAapl, "AAPL", 1), system_event('Q', 2),
                 add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 3), system_event('C', 4)});
     MemorySource src(Bytes(data.data(), data.size()));
-    Replayer r("ZZZZ");
+    SingleStockFilter r("ZZZZ");
     const ReplayReport rep = replay(src, r, ReplayOptions{});
     EXPECT_EQ(rep.frames, 4u);  // read to the end: no early verdict
     EXPECT_EQ(rep.final_status, FrameStatus::EndOfStream);
@@ -573,7 +573,7 @@ TEST(Resolve, MissingTickerIsOnlyKnownAtTheEndOfTheFeed) {
 }
 
 TEST(Resolve, ResolvedLocateIsCachedAndLaterDirectoryEntriesCannotMoveIt) {
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(77, "AAPL"),  // conflict: rejected
              add_order(77, 1, 'B', 100, "AAPL", 1'000'000),
              add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000)});
@@ -586,7 +586,7 @@ TEST(Resolve, FeedThatEndsEarlyIsDistinguishableFromAMissingTicker) {
     auto data = frames({stock_directory(kAapl, "AAPL", 1)}, /*end_of_session=*/false);
     data.push_back(0x00);  // half of a length prefix: the file was cut
     MemorySource src(Bytes(data.data(), data.size()));
-    Replayer r("MSFT");
+    SingleStockFilter r("MSFT");
     const ReplayReport rep = replay(src, r, ReplayOptions{});
     EXPECT_EQ(rep.final_status, FrameStatus::TruncatedLength);
     EXPECT_FALSE(r.locate().has_value());
@@ -619,7 +619,7 @@ TEST(Filter, TradingActionDecodesAndRejectsUnknownStates) {
 }
 
 TEST(Filter, TradingStateFollowsTheSelectedStockOnly) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {trading_action(kAapl, "AAPL", 'T', "", 1),    // start of day: not a resume
              trading_action(kMsft, "MSFT", 'H', "T1", 2),  // other stock's halt: ignored
              trading_action(kAapl, "AAPL", 'H', "T1", 3),
@@ -636,7 +636,7 @@ TEST(Filter, TradingStateFollowsTheSelectedStockOnly) {
 }
 
 TEST(Filter, ExecutionDuringAHaltIsFlagged) {
-    Replayer r = aapl();
+    SingleStockFilter r = aapl();
     feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),
              trading_action(kAapl, "AAPL", 'H', "T1", 2), executed(kAapl, 1, 10, 3)});
     EXPECT_EQ(r.stats().executions_while_halted, 1u);
@@ -648,7 +648,7 @@ TEST(Filter, SystemEventsAreKeptWhateverStockIsSelected) {
                               stock_directory(kMsft, "MSFT", 3), system_event('Q', 4),
                               system_event('M', 5), system_event('E', 6), system_event('C', 7)});
     MemorySource src(Bytes(data.data(), data.size()));
-    Replayer r("AAPL");  // not even in this feed
+    SingleStockFilter r("AAPL");  // not even in this feed
     replay(src, r, ReplayOptions{});
     const auto& ev = r.feed().system_events();
     ASSERT_EQ(ev.size(), 6u);
@@ -663,7 +663,7 @@ TEST(Filter, SystemEventsAreKeptWhateverStockIsSelected) {
 TEST(Filter, HeldMessagesKeepTheirOrderAndPhase) {
     // Add, partial execute, replace: all before AAPL's entry. Applied in order they rebuild the
     // same book as if the entry had come first; out of order they would be unknown refs.
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     feed(r, {system_event('Q', 1), add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000, 2),
              executed(kAapl, 1, 30, 3), replace(kAapl, 1, 2, 50, 1'000'100, 4),
              add_order(kAapl, 3, 'B', 10, "AAPL", 1'000'200, 5)});  // crosses ask 1,000,100
@@ -678,7 +678,7 @@ TEST(Filter, HeldMessagesKeepTheirOrderAndPhase) {
 }
 
 TEST(Filter, HeldMessagesForOtherStocksAreDiscardedWhenTheyResolve) {
-    Replayer r("AAPL");
+    SingleStockFilter r("AAPL");
     feed(r, {add_order(kMsft, 1, 'B', 100, "MSFT", 1'000'000), add_order(500, 2, 'B', 1, "X", 1),
              stock_directory(kMsft, "MSFT")});  // MSFT resolves: its held add is not ours
     EXPECT_EQ(r.pending_discarded(), 1u);
@@ -690,7 +690,7 @@ TEST(Filter, HeldMessagesForOtherStocksAreDiscardedWhenTheyResolve) {
 }
 
 TEST(Filter, PendingCapacityOverflowIsCounted) {
-    Replayer r("AAPL", /*pending_capacity=*/2);
+    SingleStockFilter r("AAPL", /*pending_capacity=*/2);
     feed(r, {add_order(kAapl, 1, 'B', 1, "AAPL", 100), add_order(kAapl, 2, 'B', 1, "AAPL", 100),
              add_order(kAapl, 3, 'B', 1, "AAPL", 100)});
     EXPECT_EQ(r.pending().held(), 2u);

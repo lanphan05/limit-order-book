@@ -80,6 +80,19 @@ std::vector<std::string> SymbolDirectory::suggest(std::string_view symbol, std::
     return out;
 }
 
+std::optional<std::string> normalize_ticker(std::string_view input) {
+    while (!input.empty() && input.front() == ' ') input.remove_prefix(1);
+    while (!input.empty() && input.back() == ' ') input.remove_suffix(1);
+    if (input.empty() || input.size() > std::tuple_size_v<Symbol>) return std::nullopt;
+    std::string out(input);
+    for (char& c : out) {
+        // Same character rule as normalize_symbol: printable ASCII, no inner space.
+        if (c < 0x21 || c > 0x7e) return std::nullopt;
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return out;
+}
+
 const char* register_result_name(SymbolDirectory::RegisterResult r) {
     using R = SymbolDirectory::RegisterResult;
     switch (r) {
