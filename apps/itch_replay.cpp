@@ -150,11 +150,12 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
         if (rep.stopped_early) {
             std::printf(
                 " by the market open at %s; stopped there.\n"
-                "  (A stock listed during the day gets its directory entry later: use "
-                "--keep-looking to read the whole file)",
+                "  A stock listed during the day gets its directory entry later: use "
+                "--keep-looking to read the whole file.\n",
                 clock_time(replayer.last_timestamp_ns()).c_str());
+        } else {
+            std::printf(".\n");
         }
-        std::printf(".\n");
         const auto similar = replayer.directory().suggest(ticker, 10);
         if (!similar.empty()) {
             std::printf("  Symbols starting with \"%.2s\":", ticker.c_str());

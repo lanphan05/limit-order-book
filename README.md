@@ -155,6 +155,22 @@ pre-market / regular hours / post-market (from System Event `Q` and `M`), and th
 book. `--snapshot-csv` writes the top `--depth` levels every N ticker messages. Exit code 0 means
 a clean replay.
 
+**Choosing the stock.** `--ticker` takes any symbol (case-insensitive, trimmed, 1 to 8
+characters). It is resolved to its stock locate from the file's own Stock Directory (`R`)
+messages, never from a hard-coded number, and only messages carrying that locate touch the book.
+A ticker that is not in the directory by the market open stops the run there with exit code 3
+and a list of similar symbols (`--keep-looking` reads the whole day, for a stock listed
+intraday).
+
+**Every stock at once.** `--all-symbols` builds an independent book for each stock locate (made
+when its `R` message arrives) and prints totals, problems summed over all books, and the
+busiest `--top N` symbols; `--summary-csv FILE` writes one row per symbol.
+
+```bash
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker msft
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --all-symbols --summary-csv all.csv --top 20
+```
+
 ### Download and verify (macOS / Linux)
 
 Needs about 3.3 GiB free for the `.gz`, plus about 7.7 GiB more if you decompress it
@@ -190,7 +206,7 @@ apps/demo.cpp                     Small walkthrough executable
 include/orderbook/itch.hpp        ITCH 5.0 message structs, big-endian reader, decode()
 include/orderbook/itch_stream.hpp Gzip/memory byte sources + BinaryFILE frame reader
 include/orderbook/itch_stats.hpp  One-pass counter: per-type counts, directory, ticker checks
-include/orderbook/itch_replay.hpp Replayer: applies one ticker's ITCH messages to an OrderBook
+include/orderbook/itch_replay.hpp SymbolBook, Replayer (one ticker), MultiReplayer (all stocks)
 src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
 apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)

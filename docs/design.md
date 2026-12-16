@@ -248,3 +248,33 @@ Write one entry per decision or optimization. Interviewers love this.
   node (key + 24-byte `Locator` + next pointer) plus bucket array; per level one map node. The
   `log L` map steps and the per-level walk in `depth`/`volume_at` are what the week 3 design
   (price-indexed level array, cached level totals, intrusive lists in a pool) removes.
+
+### 2026-12-16: Stock symbol filtering and an all-symbols mode
+- **Context:** replay must work for any ticker given on the command line, never assume AAPL's
+  locate (13 in this file), and optionally rebuild every stock at once.
+- **Choice and why:**
+  1. **Split the per-stock logic from the filtering.** `SymbolBook` = one `OrderBook` + its
+     counters; it applies whatever message it is handed. `FeedState` tracks what every mode
+     needs (Stock Directory, market phase, timestamp). `Replayer` (one ticker) and
+     `MultiReplayer` (all stocks) only decide which `SymbolBook` a message goes to.
+  2. **Resolve by stock locate from the file.** The ticker is normalised (`normalize_ticker`:
+     trim, upper-case, 1 to 8 printable ASCII) and compared with `trim_symbol` of each `R`
+     message's padded 8-byte Stock field. The first matching entry sets the locate. Messages
+     before that entry, and every message with another locate, never reach the book (counted as
+     `other_stock_messages`). Locate 0 is market-wide and never routed to a book.
+  3. **Unknown ticker.** Nasdaq sends a directory entry for every listed stock before the open,
+     so a ticker still unknown at System Event `Q` stops the run (exit 3) with symbols that
+     share its first two letters, instead of reading the rest of an 8 GB file.
+     `--keep-looking` covers a stock that is listed intraday.
+  4. **All symbols: array dispatch.** Stock locate is 16-bit, so `MultiReplayer` keeps
+     `vector<unique_ptr<SymbolBook>>` with 65,536 slots (512 KB of pointers) and routes each
+     message with one index, no hash or string compare. A book is created on its `R` message; a
+     second `R` for a used locate is counted and ignored, and messages for a locate with no
+     entry are counted and skipped.
+- **Result (real file, local only):** `--ticker aapl` resolves to locate 13 and gives exactly
+  the stage 2 numbers; `--ticker Msft` resolves to locate 5,291 (1,221,477 messages, 0 problems,
+  never locked or crossed, 0 orders left at the close); `--ticker AAPX` stops at the open after
+  6.7 M frames (1.7 s) and suggests `AA`, `AAAU`, `AAL`, ... Exit codes 0, 0, 3.
+- **Known limitations:** the all-symbols run holds every stock's live orders in memory at once
+  (each order costs a list node plus a hash node); its full-day numbers are still to be
+  recorded here.
