@@ -155,6 +155,15 @@ pre-market / regular hours / post-market (from System Event `Q` and `M`), and th
 book. `--snapshot-csv` writes the top `--depth` levels every N ticker messages. Exit code 0 means
 a clean replay.
 
+**One file, many books.** An ITCH file carries every Nasdaq security's events for the day,
+interleaved. Each security has its own book, identified in the feed by a 2-byte *stock locate*
+that Nasdaq assigns for that day only and announces in Stock Directory (`R`) messages. List a
+day's mapping with:
+
+```bash
+./build/ob_itch_directory data/12302019.NASDAQ_ITCH50.gz AAPL NVDA MSFT --csv directory.csv
+```
+
 **Choosing the stock.** `--ticker` takes any symbol (case-insensitive, trimmed, 1 to 8
 characters). It is resolved to its stock locate from the file's own Stock Directory (`R`)
 messages, never from a hard-coded number, and only messages carrying that locate touch the book.
@@ -210,7 +219,8 @@ include/orderbook/itch_replay.hpp SymbolBook, Replayer (one ticker), MultiReplay
 src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
 apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)
-apps/itch_replay.cpp              ITCH book rebuild for one ticker (ob_itch_replay)
+apps/itch_replay.cpp              ITCH book rebuild, one ticker or all (ob_itch_replay)
+apps/itch_directory.cpp           Symbol -> stock locate listing (ob_itch_directory)
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)

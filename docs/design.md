@@ -249,6 +249,46 @@ Write one entry per decision or optimization. Interviewers love this.
   `log L` map steps and the per-level walk in `depth`/`volume_at` are what the week 3 design
   (price-indexed level array, cached level totals, intrusive lists in a pool) removes.
 
+### 2026-12-16: Background: one file, many books; tickers vs stock locates
+- **One file, many securities.** A TotalView-ITCH file is the whole Nasdaq feed for a day:
+  8,906 securities in the 30 Dec 2019 file, with their messages interleaved in time order. Each
+  security has its own, independent limit order book. An AAPL order can only rest in, execute
+  in, or be cancelled from AAPL's book; it can never touch the NVDA or MSFT book. A replay
+  must therefore route every order message to exactly one book.
+- **Ticker vs stock locate.** The ticker (`AAPL`) is the security's name: an 8-byte,
+  space-padded ASCII field. The stock locate is a 2-byte unsigned integer Nasdaq assigns to the
+  security for one trading day and announces in that day's Stock Directory (`R`) messages.
+  Every later message for the security (A/F/E/C/X/D/U, trades, halts, ...) carries only the
+  locate, at byte offset 1 of the common header; add messages also repeat the ticker.
+- **Why a number.** Hundreds of millions of messages a day (268.7 M in this file) are routed by
+  this field. A 16-bit integer is 2 bytes on the wire instead of 8, compares in one
+  instruction, and can index an array directly (65,536 slots), so routing costs one load
+  instead of hashing or comparing a string. It is the same idea as an exchange's internal
+  instrument id.
+- **Never hard-code a locate.** Locates are assigned per day and are not stable across days or
+  files. The code reads them from the file being replayed. In the 30 Dec 2019 file (from
+  `ob_itch_directory`, 2 s, stopping at the open): AAPL 13, AMZN 393, MSFT 5,291, NVDA 5,708,
+  TSLA 7,992 (8,906 symbols, locates 1..8,906). On this day they are simply the symbols in
+  alphabetical order (`A` = 1, `AA` = 2, ...), which is exactly why they move between days:
+  one listing or delisting shifts every later code.
+- **Isolation, checked on the real file:** `--ticker NVDA` resolves to 5,708 and applies 456,374
+  NVDA messages while skipping 268,279,490 messages of other stocks, with 0 unknown references,
+  0 invariant failures, never locked or crossed, and an empty book at the close. AAPL (13) and
+  MSFT (5,291) give the same clean result.
+
+### Step 4.1: decoding Stock Directory (`R`) messages
+- `decode()` (stage 1) already decodes `R` (39 bytes): stock locate is a big-endian `u16` at
+  offset 1, the Stock field is `alpha<8>` at offset 11, followed by market category, financial
+  status, round lot size, and the rest of the spec's fields (`StockDirectory` in `itch.hpp`).
+- `trim_symbol()` removes the right padding (`"AAPL    "` -> `"AAPL"`); `normalize_ticker()`
+  trims and upper-cases what a user types so the two compare equal.
+- `StockDirectoryIndex` maps symbol -> locate (first entry wins, duplicates counted).
+- `ob_itch_directory FILE [SYMBOL ...] [--csv FILE] [--full-day]` prints a day's mapping. It
+  stops at the market open (System Event `Q`), when every listed security already has its
+  entry, so it reads only the first few million messages.
+- Test `Ticker.StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded` uses locate 5,291
+  (`0x14AB`) so a one-byte or little-endian read would fail.
+
 ### 2026-12-16: Stock symbol filtering and an all-symbols mode
 - **Context:** replay must work for any ticker given on the command line, never assume AAPL's
   locate (13 in this file), and optionally rebuild every stock at once.
