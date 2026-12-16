@@ -229,6 +229,7 @@ tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
 tests/symbol_directory_test.cpp   SymbolDirectory tests (conflicts, clear, per-day reset)
+tests/stock_filter_test.cpp       End-to-end stock filtering (isolation, directory edge cases)
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)

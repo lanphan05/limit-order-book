@@ -454,3 +454,22 @@ Write one entry per decision or optimization. Interviewers love this.
     `ReplayEngine` for the mapping.
 - **Not changed:** no new layers or interfaces beyond the split; same tests (134) pass; the
   real-file AAPL replay gives identical numbers.
+
+### 2026-12-16: Step 4.7: end-to-end stock filtering tests (`tests/stock_filter_test.cpp`)
+- **Core scenario:** `R AAPL=42`, `R NVDA=87`, `A AAPL #1001 100`, `A NVDA #1002 500`,
+  `E 30 from #1001`, `X 50 from #1002`. Replaying AAPL leaves exactly one live order, #1001 at
+  70 shares, and no #1002. The stream is also fed one message at a time and the AAPL book (order
+  count plus full bid and ask depth) is compared before and after every NVDA message; the
+  execution listener fires only for locate 42. NVDA replay of the same bytes is the mirror image.
+- **Edge cases covered:** padded symbols on the wire and from the user, 1-char and full 8-char
+  tickers, unknown tickers (nothing resolves, nothing is touched), invalid tickers rejected before
+  replay, orders with no directory entry held (not applied) and replayed once the entry arrives,
+  duplicate directory entries, conflicting mappings (first mapping wins, both conflicts counted),
+  locates reassigned between two replay sessions (AAPL and NVDA codes swapped on day 2),
+  system events taking the market-wide path once (single and all-stocks filters).
+- **Interleaving property test:** 3,000 random A/D/U/E events for three stocks (fixed seed).
+  Each stock's book after the mixed stream must equal its book after a stream containing only
+  its own events, and the `AllStocksFilter` result for every stock.
+- All replays use a 5-byte chunked `MemorySource` and `check_every = 1`, so frame reassembly and
+  book invariants are checked on every message. 150 tests pass under GCC, GCC+ASan/UBSan and
+  Clang.

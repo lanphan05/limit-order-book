@@ -73,7 +73,8 @@ if(OB_BUILD_TESTS)
   target_link_libraries(itch_tests PRIVATE itch GTest::gtest_main)
   gtest_discover_tests(itch_tests)
 
-  add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp)
+  add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp
+                                 tests/stock_filter_test.cpp)
   target_link_libraries(itch_replay_tests PRIVATE itch_replay GTest::gtest_main)
   gtest_discover_tests(itch_replay_tests)
 
