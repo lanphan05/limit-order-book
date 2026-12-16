@@ -302,10 +302,8 @@ Write one entry per decision or optimization. Interviewers love this.
      message's padded 8-byte Stock field. The first matching entry sets the locate. Messages
      before that entry, and every message with another locate, never reach the book (counted as
      `other_stock_messages`). Locate 0 is market-wide and never routed to a book.
-  3. **Unknown ticker.** Nasdaq sends a directory entry for every listed stock before the open,
-     so a ticker still unknown at System Event `Q` stops the run (exit 3) with symbols that
-     share its first two letters, instead of reading the rest of an 8 GB file.
-     `--keep-looking` covers a stock that is listed intraday.
+  3. **Unknown ticker.** Superseded by step 4.4 below: the run no longer stops at the open by
+     default.
   4. **All symbols: array dispatch.** Stock locate is 16-bit, so `MultiReplayer` keeps
      `vector<unique_ptr<SymbolBook>>` with 65,536 slots (512 KB of pointers) and routes each
      message with one index, no hash or string compare. A book is created on its `R` message; a
@@ -386,3 +384,19 @@ Write one entry per decision or optimization. Interviewers love this.
   books; `replay()` calls it first because one source is one trading day and its locates mean
   nothing for another day. A test replays two days where locate 13 is AAPL on day 1 and AAL
   on day 2, and checks nothing from day 1 survives.
+
+### 2026-12-16: Step 4.4: ticker from the command line, resolved once, reported missing late
+- `ob_itch_replay FILE --ticker AAPL|NVDA|MSFT|...` normalises the argument, stores it in the
+  `Replayer`, and resolves it when its Stock Directory message is `Added` to the directory.
+- **Cached identifier.** After resolution the replayer holds the 16-bit locate; each of the
+  268.7 M messages is routed by `h.stock_locate != locate` (one integer compare). The string is
+  compared only for `R` messages (8,906 per day), never per order event.
+- **No premature "missing".** Earlier the tool stopped at the market open (System Event `Q`)
+  if the ticker was still unknown. That is a guess: a security listed during the day gets its
+  directory entry then. The default is now to read the whole feed and report a missing ticker
+  only at the end, when no more directory messages can arrive. `--stop-at-open` keeps the
+  quick behaviour as an explicit choice.
+- **Clear errors, nonzero exit.** The reason is printed on stderr and kept distinct:
+  not in the feed after a full read (exit 3); not in the first N frames with `--limit`
+  (exit 3, "more may follow"); not by the open with `--stop-at-open` (exit 3); the feed ended
+  early, truncated or a gzip error (exit 2). Similar symbols are suggested in each case.

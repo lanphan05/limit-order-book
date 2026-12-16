@@ -525,3 +525,60 @@ TEST(Symbol, ReplayersSkipDirectoryEntriesWithInvalidSymbols) {
     EXPECT_EQ(all.find(1), nullptr);                    // no book for an unnamed stock...
     EXPECT_EQ(all.unregistered_locate_messages(), 1u);  // ...so its add is counted and skipped
 }
+
+// ---------------------------------------------------------------------------------------------
+// Step 4.4: resolving the requested ticker from the feed
+// ---------------------------------------------------------------------------------------------
+
+TEST(Resolve, TickerListedAfterTheOpenIsStillResolved) {
+    // A new issue gets its Stock Directory entry during the day. Without stop_if the replay
+    // keeps looking, resolves it when the entry arrives and applies everything after it.
+    const auto data = frames({
+        stock_directory(kAapl, "AAPL", 1),
+        system_event('Q', 2),
+        add_order(900, 1, 'B', 100, "NEWCO", 1'000'000, 3),  // before NEWCO's entry: skipped
+        stock_directory(900, "NEWCO", 4),
+        add_order(900, 2, 'B', 100, "NEWCO", 1'000'000, 5),
+    });
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("NEWCO");
+    const ReplayReport rep = replay(src, r, ReplayOptions{});
+    EXPECT_FALSE(rep.stopped_early);
+    ASSERT_EQ(r.locate(), 900u);
+    EXPECT_FALSE(r.book().contains(1));
+    EXPECT_TRUE(r.book().contains(2));
+    EXPECT_EQ(r.other_stock_messages(), 1u);
+}
+
+TEST(Resolve, MissingTickerIsOnlyKnownAtTheEndOfTheFeed) {
+    const auto data =
+        frames({stock_directory(kAapl, "AAPL", 1), system_event('Q', 2),
+                add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 3), system_event('C', 4)});
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("ZZZZ");
+    const ReplayReport rep = replay(src, r, ReplayOptions{});
+    EXPECT_EQ(rep.frames, 4u);  // read to the end: no early verdict
+    EXPECT_EQ(rep.final_status, FrameStatus::EndOfStream);
+    EXPECT_FALSE(rep.stopped_early);
+    EXPECT_FALSE(r.locate().has_value());
+}
+
+TEST(Resolve, ResolvedLocateIsCachedAndLaterDirectoryEntriesCannotMoveIt) {
+    Replayer r("AAPL");
+    feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(77, "AAPL"),  // conflict: rejected
+             add_order(77, 1, 'B', 100, "AAPL", 1'000'000),
+             add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000)});
+    EXPECT_EQ(r.locate(), kAapl);
+    EXPECT_FALSE(r.book().contains(1));
+    EXPECT_TRUE(r.book().contains(2));
+}
+
+TEST(Resolve, FeedThatEndsEarlyIsDistinguishableFromAMissingTicker) {
+    auto data = frames({stock_directory(kAapl, "AAPL", 1)}, /*end_of_session=*/false);
+    data.push_back(0x00);  // half of a length prefix: the file was cut
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("MSFT");
+    const ReplayReport rep = replay(src, r, ReplayOptions{});
+    EXPECT_EQ(rep.final_status, FrameStatus::TruncatedLength);
+    EXPECT_FALSE(r.locate().has_value());
+}

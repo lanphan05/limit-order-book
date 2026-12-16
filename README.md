@@ -167,9 +167,10 @@ day's mapping with:
 **Choosing the stock.** `--ticker` takes any symbol (case-insensitive, trimmed, 1 to 8
 characters). It is resolved to its stock locate from the file's own Stock Directory (`R`)
 messages, never from a hard-coded number, and only messages carrying that locate touch the book.
-A ticker that is not in the directory by the market open stops the run there with exit code 3
-and a list of similar symbols (`--keep-looking` reads the whole day, for a stock listed
-intraday).
+The locate is cached once resolved, so each message is matched by a 16-bit compare. A ticker
+is reported missing only after the whole feed has been read (a stock listed intraday gets its
+directory entry late): exit code 3, a clear error on stderr and similar symbols.
+`--stop-at-open` gives up at the market open instead, which is quicker for a typo.
 
 **Every stock at once.** `--all-symbols` builds an independent book for each stock locate (made
 when its `R` message arrives) and prints totals, problems summed over all books, and the

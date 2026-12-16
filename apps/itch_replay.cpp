@@ -2,19 +2,20 @@
 //
 //   One ticker (any symbol in the file's Stock Directory):
 //     ./build/ob_itch_replay FILE.gz --ticker AAPL [--limit FRAMES] [--check-every N]
-//         [--snapshot-every N --snapshot-csv FILE] [--depth D] [--keep-looking]
+//         [--snapshot-every N --snapshot-csv FILE] [--depth D] [--stop-at-open]
 //   Every stock, one independent book each:
 //     ./build/ob_itch_replay FILE.gz --all-symbols [--limit FRAMES] [--check-every N]
 //         [--summary-csv FILE] [--top N]
 //
 // The ticker is resolved to its stock locate from the file's own Stock Directory ('R')
 // messages; nothing is hard-coded. Only messages with that locate touch the book. A ticker not
-// in the directory by the market open stops the run early (exit 3) unless --keep-looking is
-// given. Replay never matches: ITCH reports executions that already happened.
+// in the feed is reported once the whole feed has been read (no directory message can follow),
+// with exit code 3; --stop-at-open gives up at the market open instead. Replay never matches:
+// ITCH reports executions that already happened.
 //
 // Exit code: 0 clean; 2 replay problems (decode errors, reference problems, invariant failure,
-// crossed during regular hours); 3 the ticker is not in the file's Stock Directory; 1 usage or
-// open errors.
+// crossed during regular hours, or the feed ended early); 3 the ticker could not be resolved
+// from the feed's Stock Directory; 1 usage or open errors.
 
 #include "orderbook/itch_replay.hpp"
 
@@ -39,7 +40,7 @@ void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s FILE[.gz] --ticker SYMBOL [--limit FRAMES] [--check-every N]\n"
                  "           [--snapshot-every N --snapshot-csv FILE] [--depth LEVELS]\n"
-                 "           [--keep-looking]\n"
+                 "           [--stop-at-open]\n"
                  "       %s FILE[.gz] --all-symbols [--limit FRAMES] [--check-every N]\n"
                  "           [--summary-csv FILE] [--top N]\n",
                  argv0, argv0);
@@ -107,17 +108,60 @@ void print_invariants(const ReplayReport& rep) {
 const char* kPhases[] = {"pre-market", "regular hours", "post-market"};
 constexpr int kRegular = static_cast<int>(MarketPhase::RegularHours);
 
+// The requested ticker never got a Stock Directory entry. Say why the search ended, so a missing
+// symbol is never confused with a file that ended early. Returns the exit code.
+int report_unresolved(const std::string& ticker, const Replayer& replayer,
+                      const ReplayReport& rep) {
+    const std::size_t known = replayer.directory().size();
+    int code = 3;
+    if (!rep.source_error.empty() || rep.final_status == FrameStatus::TruncatedLength ||
+        rep.final_status == FrameStatus::TruncatedPayload) {
+        std::fprintf(stderr,
+                     "error: ticker %s could not be resolved: the feed ended early (%s) after "
+                     "%" PRIu64 " frames and %zu directory entries\n",
+                     ticker.c_str(),
+                     rep.source_error.empty() ? "truncated frame" : rep.source_error.c_str(),
+                     rep.frames, known);
+        code = 2;
+    } else if (rep.stopped_at_limit) {
+        std::fprintf(stderr,
+                     "error: ticker %s was not in the first %" PRIu64
+                     " frames (--limit); %zu directory entries seen so far, more may follow\n",
+                     ticker.c_str(), rep.frames, known);
+    } else if (rep.stopped_early) {
+        std::fprintf(stderr,
+                     "error: ticker %s had no Stock Directory entry by the market open at %s "
+                     "(%zu symbols); stopped there because of --stop-at-open\n",
+                     ticker.c_str(), clock_time(replayer.last_timestamp_ns()).c_str(), known);
+    } else {
+        std::fprintf(stderr,
+                     "error: ticker %s is not in this feed: none of its %zu Stock Directory "
+                     "entries (whole file read) names it\n",
+                     ticker.c_str(), known);
+    }
+    const auto similar = replayer.directory().suggest(ticker, 10);
+    if (!similar.empty()) {
+        std::fprintf(stderr, "  symbols starting with \"%.2s\":", ticker.c_str());
+        for (const auto& sym : similar) std::fprintf(stderr, " %s", sym.c_str());
+        std::fprintf(stderr, "\n");
+    }
+    return code;
+}
+
 // ------------------------------------------------------------------------------------------
 // --ticker
 // ------------------------------------------------------------------------------------------
 int run_single(const std::string& path, ByteSource& source, const std::string& ticker,
                ReplayOptions opt, const std::string& csv_path, std::size_t levels,
-               bool keep_looking) {
+               bool stop_at_open) {
+    // The ticker is stored as given (normalised) and resolved to its stock locate when its
+    // Stock Directory message arrives; from then on every message is matched by that cached
+    // 16-bit locate, never by string.
     Replayer replayer(ticker);
-    // Nasdaq sends the Stock Directory for every listed stock before the market opens; only
-    // new issues get one later in the day. So a ticker still unknown at the open (System Event
-    // 'Q') is almost certainly not in the file: stop instead of reading the rest of the day.
-    if (!keep_looking) {
+    // A ticker is only reported missing once no more directory messages can arrive: at the end
+    // of the feed. Directory messages normally all precede the open, but a stock listed during
+    // the day gets its entry later, so stopping at the open is opt-in (--stop-at-open).
+    if (stop_at_open) {
         opt.stop_if = [&] {
             return !replayer.locate() && replayer.phase() != MarketPhase::PreMarket;
         };
@@ -143,27 +187,7 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
 
     std::printf("ITCH 5.0 replay: %s, ticker %s\n", path.c_str(), ticker.c_str());
     print_report_header(path, rep, secs);
-    if (!replayer.locate()) {
-        std::printf("\n  %s is not in this file's Stock Directory (%zu symbols)", ticker.c_str(),
-                    replayer.directory().size());
-        if (rep.stopped_at_limit) std::printf(" within the first %" PRIu64 " frames", rep.frames);
-        if (rep.stopped_early) {
-            std::printf(
-                " by the market open at %s; stopped there.\n"
-                "  A stock listed during the day gets its directory entry later: use "
-                "--keep-looking to read the whole file.\n",
-                clock_time(replayer.last_timestamp_ns()).c_str());
-        } else {
-            std::printf(".\n");
-        }
-        const auto similar = replayer.directory().suggest(ticker, 10);
-        if (!similar.empty()) {
-            std::printf("  Symbols starting with \"%.2s\":", ticker.c_str());
-            for (const auto& s : similar) std::printf(" %s", s.c_str());
-            std::printf("\n");
-        }
-        return 3;
-    }
+    if (!replayer.locate()) return report_unresolved(ticker, replayer, rep);
 
     const ReplayStats& s = replayer.stats();
     const ob::OrderBook& book = replayer.book();
@@ -354,7 +378,7 @@ int main(int argc, char** argv) {
     const std::string path = argv[1];
     std::optional<std::string> ticker_arg;
     bool all_symbols = false;
-    bool keep_looking = false;
+    bool stop_at_open = false;
     std::string csv_path, summary_path;
     std::size_t levels = 5, top = 20;
     ReplayOptions opt;
@@ -364,8 +388,8 @@ int main(int argc, char** argv) {
             ticker_arg = argv[++i];
         } else if (std::strcmp(argv[i], "--all-symbols") == 0) {
             all_symbols = true;
-        } else if (std::strcmp(argv[i], "--keep-looking") == 0) {
-            keep_looking = true;
+        } else if (std::strcmp(argv[i], "--stop-at-open") == 0) {
+            stop_at_open = true;
         } else if (std::strcmp(argv[i], "--limit") == 0 && has_value) {
             opt.max_frames = std::strtoull(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--check-every") == 0 && has_value) {
@@ -408,5 +432,5 @@ int main(int argc, char** argv) {
         return 1;
     }
     return all_symbols ? run_all(path, source, opt, summary_path, top)
-                       : run_single(path, source, *ticker, opt, csv_path, levels, keep_looking);
+                       : run_single(path, source, *ticker, opt, csv_path, levels, stop_at_open);
 }

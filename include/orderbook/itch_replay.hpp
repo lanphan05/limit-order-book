@@ -185,9 +185,11 @@ class ReplaySink {
     virtual void reset() = 0;
 };
 
-// Replays ONE ticker. The ticker is resolved to its stock locate from the Stock Directory ('R')
-// messages of the file itself (never hard-coded). Only messages with that locate touch the book;
-// messages before the ticker's directory entry, and all other stocks, are skipped.
+// Replays ONE ticker. The ticker is stored at construction and resolved to its stock locate when
+// its Stock Directory ('R') message arrives (never hard-coded); the locate is then cached, so
+// each later message is routed by one 16-bit compare, with no string lookup. Only messages
+// with that locate touch the book; messages before the ticker's directory entry, and all other
+// stocks, are skipped. A ticker can be resolved at any point in the feed (an intraday listing).
 class Replayer final : public ReplaySink {
   public:
     // `ticker` must already be normalised (see normalize_ticker).
