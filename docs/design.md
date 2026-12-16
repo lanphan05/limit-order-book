@@ -597,3 +597,12 @@ Write one entry per decision or optimization. Interviewers love this.
     end; 0 unknown refs, 0 invariant violations; 70.7 s, 3.80 M decoded messages/s.
   - `--all-symbols --limit 30000000` (to 09:50): 28,553,040 modifications; peak 1,703,856
     live orders at 09:40:27; 20.6 s, 1.45 M decoded messages/s (1.38 M book modifications/s).
+
+### 2026-12-16: Step 9: comprehensive tests
+- Every listed unit case was already covered; `docs/testing.md` maps each to its tests.
+- New `tests/replay_scenarios_test.cpp`: 5 deterministic ITCH sequences with hand-checked final
+  books through the full pipeline, including the brief's example verbatim.
+- New `tests/itch_data_test.cpp` (`itch_data_tests`): a whole AAPL day from the real file.
+  Built always; skips without the file; registered with ctest only with `-DOB_DATA_TESTS=ON`
+  (label `data`). 7/7 pass on 2019-12-30 in 80 s. `docs/testing.md` explains why internal
+  consistency is not proof of historical accuracy.

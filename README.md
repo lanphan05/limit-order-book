@@ -48,6 +48,11 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=ON
 cmake --build build-asan -j && ctest --test-dir build-asan
 ```
 
+Tests: unit tests, synthetic ITCH integration scenarios with known final books, and an opt-in
+test that replays a whole AAPL day from the real Nasdaq file (it skips when the file is absent).
+What each covers, how to run the real-data test, and what it does and does not prove are in
+[docs/testing.md](docs/testing.md).
+
 ## Benchmark
 
 `ob_benchmark` replays a deterministic synthetic stream of limit adds, cancels and modifies.
@@ -277,6 +282,8 @@ tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priorit
 tests/symbol_directory_test.cpp   SymbolDirectory tests (conflicts, clear, per-day reset)
 tests/stock_filter_test.cpp       End-to-end stock filtering (isolation, directory edge cases)
 tests/book_snapshot_test.cpp      Snapshot fields, CSV, trading date, snapshot timing
+tests/replay_scenarios_test.cpp   Synthetic ITCH sequences with hand-checked final books
+tests/itch_data_test.cpp          Real AAPL day from the Nasdaq file (skips without it)
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)
