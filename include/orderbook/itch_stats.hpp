@@ -17,25 +17,15 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "orderbook/itch.hpp"
 #include "orderbook/itch_stream.hpp"
+#include "orderbook/symbol_directory.hpp"
 
 namespace ob::itch {
 
 using TypeCounts = std::array<std::uint64_t, 256>;  // indexed by the type byte
-
-// Symbol -> stock locate, built from Stock Directory ('R') messages.
-class StockDirectoryIndex {
-  public:
-    // Returns false if the symbol was already present (the first entry is kept).
-    bool add(const StockDirectory& d);
-    std::optional<std::uint16_t> locate(std::string_view symbol) const;
-    std::size_t size() const { return by_symbol_.size(); }
-
-  private:
-    std::unordered_map<std::string, std::uint16_t> by_symbol_;
-};
 
 struct TickerStats {
     std::string symbol;
@@ -81,8 +71,10 @@ struct ScanReport {
     std::uint64_t first_timestamp_ns = 0;
     std::uint64_t last_timestamp_ns = 0;
 
-    StockDirectoryIndex directory;
+    SymbolDirectory directory;
     std::uint64_t duplicate_directory_symbols = 0;
+    std::uint64_t conflicting_directory_entries = 0;  // symbol or locate already mapped elsewhere
+    std::uint64_t invalid_directory_symbols = 0;  // empty / badly padded / non-printable / locate 0
 
     TickerStats ticker;
 

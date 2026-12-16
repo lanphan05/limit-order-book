@@ -25,7 +25,7 @@ target_include_directories(orderbook PUBLIC include)
 
 # ITCH 5.0 decoder + streaming reader. zlib decompresses the .gz file incrementally.
 find_package(ZLIB REQUIRED)
-add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp)
+add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp src/symbol_directory.cpp)
 target_include_directories(itch PUBLIC include)
 target_link_libraries(itch PUBLIC ZLIB::ZLIB)
 
@@ -35,6 +35,10 @@ target_link_libraries(itch_replay PUBLIC itch orderbook)
 
 add_executable(ob_itch_replay apps/itch_replay.cpp)
 target_link_libraries(ob_itch_replay PRIVATE itch_replay)
+
+# Symbol -> stock locate listing for one trading day's file.
+add_executable(ob_itch_directory apps/itch_directory.cpp)
+target_link_libraries(ob_itch_directory PRIVATE itch_replay)
 
 add_executable(ob_itch_stats apps/itch_stats.cpp)
 target_link_libraries(ob_itch_stats PRIVATE itch)
@@ -67,7 +71,7 @@ if(OB_BUILD_TESTS)
   target_link_libraries(itch_tests PRIVATE itch GTest::gtest_main)
   gtest_discover_tests(itch_tests)
 
-  add_executable(itch_replay_tests tests/itch_replay_test.cpp)
+  add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp)
   target_link_libraries(itch_replay_tests PRIVATE itch_replay GTest::gtest_main)
   gtest_discover_tests(itch_replay_tests)
 

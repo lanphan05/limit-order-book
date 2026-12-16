@@ -48,13 +48,18 @@ TEST(Replay, StockDirectoryRegistersSymbolsAndSelectsTheTicker) {
     EXPECT_EQ(r.directory().locate("MSFT"), kMsft);
 }
 
-TEST(Replay, MessagesBeforeTheDirectoryOrForOtherStocksAreIgnored) {
+TEST(Replay, MessagesBeforeTheDirectoryAreHeldAndOtherStocksIgnored) {
     Replayer r("AAPL");
-    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});  // locate not known yet
-    feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(kMsft, "MSFT")});
-    feed(r, {add_order(kMsft, 2, 'B', 100, "MSFT", 1'000'000)});
+    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});  // locate not known yet: held
+    EXPECT_EQ(r.pending().held(), 1u);
     EXPECT_EQ(r.book().order_count(), 0u);
-    EXPECT_EQ(r.stats().added_orders, 0u);
+    feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(kMsft, "MSFT")});
+    EXPECT_EQ(r.pending().held(), 0u);
+    EXPECT_TRUE(r.book().contains(1));  // applied when AAPL resolved, not lost
+    EXPECT_EQ(r.stats().applied_from_pending, 1u);
+    feed(r, {add_order(kMsft, 2, 'B', 100, "MSFT", 1'000'000)});
+    EXPECT_EQ(r.book().order_count(), 1u);
+    EXPECT_EQ(r.stats().added_orders, 1u);
 }
 
 TEST(Replay, AddAndAddWithMpidInsertPassivelyWithIntegerPrices) {
@@ -249,9 +254,7 @@ TEST(Replay, StreamReplayRunsChecksAndSnapshots) {
     ReplayOptions opt;
     opt.check_every = 1;
     opt.snapshot_every = 3;
-    opt.on_snapshot = [&](const Replayer& rp) {
-        snapshot_sizes.push_back(rp.book().order_count());
-    };
+    opt.on_snapshot = [&] { snapshot_sizes.push_back(r.book().order_count()); };
     const ReplayReport rep = replay(src, r, opt);
 
     EXPECT_EQ(rep.frames, 13u);
@@ -267,4 +270,429 @@ TEST(Replay, StreamReplayRunsChecksAndSnapshots) {
     EXPECT_EQ(r.stats().executed_shares_c_printable, 120u);
     EXPECT_EQ(r.stats().executed_shares_c_non_printable, 50u);
     EXPECT_EQ(r.stats().cancelled_shares, 50u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Symbol filtering
+// ---------------------------------------------------------------------------------------------
+
+TEST(Ticker, NormalizeTrimsUppercasesAndValidates) {
+    EXPECT_EQ(normalize_ticker("aapl"), "AAPL");
+    EXPECT_EQ(normalize_ticker("  MSFT "), "MSFT");
+    EXPECT_FALSE(normalize_ticker("BRK A").has_value());      // ITCH symbols have no inner space
+    EXPECT_EQ(normalize_ticker("agm.a"), "AGM.A");            // punctuation used by real symbols
+    EXPECT_EQ(normalize_ticker("ABCDEFGH"), "ABCDEFGH");      // full 8-character field
+    EXPECT_FALSE(normalize_ticker("ABCDEFGHI").has_value());  // longer than the ITCH field
+    EXPECT_FALSE(normalize_ticker("").has_value());
+    EXPECT_FALSE(normalize_ticker("   ").has_value());
+    EXPECT_FALSE(normalize_ticker("AA\tPL").has_value());
+}
+
+TEST(Ticker, LocateComesFromTheFileNotAConstant) {
+    // AAPL is locate 13 in the Dec 2019 file; here it is 4242. Nothing may assume 13.
+    Replayer r("AAPL");
+    feed(r, {stock_directory(4242, "AAPL"), add_order(4242, 1, 'B', 100, "AAPL", 1'000'000),
+             add_order(13, 2, 'B', 100, "AAPL", 1'000'000)});  // locate 13 is not AAPL here
+    EXPECT_EQ(r.locate(), 4242u);
+    EXPECT_EQ(r.book().order_count(), 1u);
+    EXPECT_TRUE(r.book().contains(1));
+    EXPECT_EQ(r.other_stock_messages(), 1u);
+}
+
+TEST(Ticker, PaddedDirectorySymbolMatches) {
+    // stock_directory() pads to 8 with spaces; a 1-letter and an 8-letter symbol both resolve.
+    Replayer one("F");
+    Replayer eight("ABCDEFGH");
+    for (Replayer* r : {&one, &eight}) {
+        feed(*r, {stock_directory(1, "F"), stock_directory(2, "ABCDEFGH")});
+    }
+    EXPECT_EQ(one.locate(), 1u);
+    EXPECT_EQ(eight.locate(), 2u);
+}
+
+TEST(Ticker, OtherStocksNeverTouchTheBookEvenWithTheSameReference) {
+    // Refs are unique per day in real files; even if another stock reused one, it must not
+    // execute, cancel, delete or replace this stock's order.
+    Replayer r = aapl();
+    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000), executed(kMsft, 1, 50),
+             cancel(kMsft, 1, 10), replace(kMsft, 1, 2, 5, 1), del(kMsft, 1)});
+    EXPECT_EQ(r.book().find(1)->quantity, 100u);
+    EXPECT_EQ(r.stats().problems(), 0u);
+    EXPECT_EQ(r.other_stock_messages(), 4u);
+}
+
+TEST(Ticker, UnknownTickerLeavesAnEmptyBookAndNoLocate) {
+    Replayer r("ZZZZ");
+    feed(r, {stock_directory(kAapl, "AAPL"), add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000)});
+    EXPECT_FALSE(r.locate().has_value());
+    EXPECT_EQ(r.book().order_count(), 0u);
+    EXPECT_EQ(r.directory().size(), 1u);
+}
+
+TEST(Ticker, DirectorySuggestsSymbolsWithTheSamePrefix) {
+    Replayer r("AAPX");
+    feed(r, {stock_directory(1, "AAPL"), stock_directory(2, "AAL"), stock_directory(3, "MSFT"),
+             stock_directory(4, "A")});
+    EXPECT_EQ(r.directory().suggest("AAPX", 10), (std::vector<std::string>{"AAL", "AAPL"}));
+    EXPECT_EQ(r.directory().suggest("AAPX", 1), (std::vector<std::string>{"AAL"}));
+    EXPECT_TRUE(r.directory().suggest("QQQ", 10).empty());
+}
+
+TEST(Ticker, StopIfEndsTheReplayEarly) {
+    // The tool stops when the market opens without the ticker in the directory.
+    const auto data = frames({stock_directory(kAapl, "AAPL", 2), system_event('Q', 3),
+                              add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 4)});
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("ZZZZ");
+    ReplayOptions opt;
+    opt.stop_if = [&] { return !r.locate() && r.phase() != MarketPhase::PreMarket; };
+    const ReplayReport rep = replay(src, r, opt);
+    EXPECT_TRUE(rep.stopped_early);
+    EXPECT_EQ(rep.frames, 2u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// All symbols, one book each
+// ---------------------------------------------------------------------------------------------
+
+TEST(MultiReplay, EachStockGetsItsOwnBook) {
+    MultiReplayer m;
+    const std::vector<Msg> msgs = {
+        stock_directory(kAapl, "AAPL"),
+        stock_directory(kMsft, "MSFT"),
+        add_order(kAapl, 1, 'B', 100, "AAPL", 2'915'200),
+        add_order(kMsft, 2, 'S', 50, "MSFT", 1'575'000),
+        add_order(kMsft, 3, 'B', 70, "MSFT", 1'574'900),
+        executed(kAapl, 1, 40),
+        replace(kMsft, 2, 4, 60, 1'575'100),
+        del(kMsft, 3),
+    };
+    for (const Msg& msg : msgs) {
+        Message decoded;
+        ASSERT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), decoded).status,
+                  DecodeStatus::Ok);
+        m.on_message(decoded);
+    }
+    EXPECT_EQ(m.symbol_count(), 2u);
+    const SymbolBook* aapl_book = m.find("AAPL");
+    const SymbolBook* msft_book = m.find("MSFT");
+    ASSERT_NE(aapl_book, nullptr);
+    ASSERT_NE(msft_book, nullptr);
+    EXPECT_EQ(m.find(kAapl), aapl_book);
+    EXPECT_EQ(aapl_book->symbol(), "AAPL");
+    EXPECT_EQ(aapl_book->book().find(1)->quantity, 60u);
+    EXPECT_FALSE(aapl_book->book().contains(2));  // MSFT's orders live in MSFT's book only
+    EXPECT_EQ(msft_book->book().order_count(), 1u);
+    EXPECT_EQ(msft_book->book().best_ask(), 1'575'100);
+    EXPECT_FALSE(msft_book->book().best_bid().has_value());
+    EXPECT_EQ(m.find("GOOG"), nullptr);
+    std::string error;
+    EXPECT_TRUE(m.check_invariants(&error)) << error;
+
+    std::size_t visited = 0;
+    m.for_each([&](const SymbolBook& b) {
+        ++visited;
+        EXPECT_EQ(b.stats().problems(), 0u);
+    });
+    EXPECT_EQ(visited, 2u);
+}
+
+TEST(MultiReplay, MessagesForAnUnregisteredLocateAreHeldUntilTheirEntryArrives) {
+    MultiReplayer m;
+    const auto data = frames({
+        add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),  // before AAPL's directory entry
+        stock_directory(kAapl, "AAPL", 2),
+        stock_directory(kAapl, "DUPE", 2),  // second entry for the same locate: first wins
+        add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000, 3),
+        add_order(777, 3, 'S', 100, "ZZZZ", 1'000'000, 4),  // locate never registered
+    });
+    MemorySource src(Bytes(data.data(), data.size()));
+    ReplayOptions opt;
+    opt.check_every = 1;
+    const ReplayReport rep = replay(src, m, opt);
+    EXPECT_EQ(rep.applied_messages, 1u);  // directly; the early add is applied from pending
+    EXPECT_EQ(rep.invariant_failures, 0u);
+    EXPECT_EQ(m.unregistered_locate_messages(), 2u);
+    EXPECT_EQ(m.duplicate_locate_entries(), 1u);
+    EXPECT_EQ(m.find(kAapl)->symbol(), "AAPL");
+    EXPECT_EQ(m.find(kAapl)->book().order_count(), 2u);  // order 1 was held, then applied
+    EXPECT_EQ(m.find(kAapl)->stats().applied_from_pending, 1u);
+    EXPECT_EQ(m.pending().held(), 1u);  // locate 777 never got an entry: still held, reported
+}
+
+TEST(Ticker, StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded) {
+    // Locate 5,291 = 0x14AB needs both bytes; a 1-byte read would give 0x14 or 0xAB.
+    const Msg m = stock_directory(5291, "MSFT");
+    ASSERT_EQ(m.bytes.size(), 39u);
+    EXPECT_EQ(m.bytes[1], 0x14);  // offset 1: stock locate, most significant byte first
+    EXPECT_EQ(m.bytes[2], 0xAB);
+    EXPECT_EQ(std::string(m.bytes.begin() + 11, m.bytes.begin() + 19), "MSFT    ");  // offset 11
+
+    Message decoded;
+    ASSERT_EQ(decode(Bytes(m.bytes.data(), m.bytes.size()), decoded).status, DecodeStatus::Ok);
+    const auto* d = std::get_if<StockDirectory>(&decoded);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(d->header.stock_locate, 5291u);
+    EXPECT_EQ(trim_symbol(d->stock), "MSFT");
+
+    Replayer r("MSFT");
+    r.on_message(decoded);
+    EXPECT_EQ(r.locate(), 5291u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 4.2: normalising fixed-width Stock fields
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+Symbol field(std::string_view bytes) {  // exactly 8 bytes, as they arrive on the wire
+    Symbol s{};
+    for (std::size_t i = 0; i < s.size(); ++i) s[i] = bytes[i];
+    return s;
+}
+}  // namespace
+
+TEST(Symbol, RemovesTrailingPadding) {
+    const Symbol aapl = field("AAPL    ");
+    const NormalizedSymbol n = normalize_symbol(aapl);
+    EXPECT_TRUE(n.ok());
+    EXPECT_EQ(n.symbol, "AAPL");
+    // The result views its input, so the 8-byte field must outlive it (not a temporary).
+    const Symbol one = field("A       ");
+    const Symbol full = field("ABCDEFGH");
+    EXPECT_EQ(normalize_symbol(one).symbol, "A");
+    EXPECT_EQ(normalize_symbol(full).symbol, "ABCDEFGH");  // no padding at all
+}
+
+TEST(Symbol, KeepsPunctuationRealSymbolsUse) {
+    for (const char* s : {"AGM.A   ", "ABR-A   ", "ACEL+   ", "AAN=    ", "PBI^    ", "AB*     "}) {
+        EXPECT_TRUE(normalize_symbol(field(s)).ok()) << s;
+    }
+}
+
+TEST(Symbol, PaddedAndUnpaddedDoNotCompareEqualWithoutNormalising) {
+    // The failure mode the normalisation prevents: a byte-for-byte compare or a hash-map lookup
+    // with the raw 8-byte field never matches the user's "AAPL".
+    const Symbol raw = field("AAPL    ");
+    EXPECT_NE(std::string_view(raw.data(), raw.size()), "AAPL");
+    EXPECT_EQ(normalize_symbol(raw).symbol, "AAPL");
+}
+
+TEST(Symbol, InvalidFieldsAreReportedExplicitly) {
+    EXPECT_EQ(normalize_symbol(field("        ")).status, SymbolStatus::Empty);
+    EXPECT_EQ(normalize_symbol(field(" AAPL   ")).status, SymbolStatus::LeadingSpace);
+    EXPECT_EQ(normalize_symbol(field("AB  CD  ")).status, SymbolStatus::EmbeddedSpace);
+    EXPECT_EQ(normalize_symbol(field(std::string_view("AAPL\0\0\0\0", 8))).status,
+              SymbolStatus::InvalidCharacter);  // NUL padding instead of spaces
+    EXPECT_EQ(normalize_symbol(field("AA\tPL   ")).status, SymbolStatus::InvalidCharacter);
+    EXPECT_EQ(normalize_symbol(field("AAPL\x7f   ")).status, SymbolStatus::InvalidCharacter);
+    EXPECT_EQ(normalize_symbol(field("\xC3\x89TF    ")).status, SymbolStatus::InvalidCharacter);
+    for (const char* bad : {"        ", " AAPL   ", "AB  CD  "}) {
+        const NormalizedSymbol n = normalize_symbol(field(bad));
+        EXPECT_FALSE(n.ok());
+        EXPECT_TRUE(n.symbol.empty());  // never a half-usable symbol
+    }
+    EXPECT_STREQ(symbol_status_name(SymbolStatus::Empty), "empty (all spaces)");
+}
+
+TEST(Symbol, DirectoryLookupIgnoresPaddingAndRejectsInvalidEntries) {
+    SymbolDirectory index;
+    Message m;
+    auto entry = [&](std::uint16_t locate, std::string_view sym) {
+        const Msg msg = stock_directory(locate, sym);
+        EXPECT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), m).status, DecodeStatus::Ok);
+        return index.add(std::get<StockDirectory>(m));
+    };
+    using AR = SymbolDirectory::RegisterResult;
+    EXPECT_EQ(entry(13, "AAPL"), AR::Added);
+    EXPECT_EQ(entry(14, "AAPL"), AR::SymbolConflict);
+    EXPECT_EQ(entry(15, ""), AR::InvalidSymbol);       // all spaces
+    EXPECT_EQ(entry(16, " MSFT"), AR::InvalidSymbol);  // leading space
+    EXPECT_EQ(index.size(), 1u);
+    EXPECT_EQ(index.locate("AAPL"), 13u);
+    EXPECT_EQ(index.locate("AAPL    "), 13u);  // padded form finds the same entry
+    EXPECT_FALSE(index.locate("").has_value());
+}
+
+TEST(Symbol, ReplayersSkipDirectoryEntriesWithInvalidSymbols) {
+    Replayer one("AAPL");
+    feed(one, {stock_directory(1, ""), stock_directory(kAapl, "AAPL")});
+    EXPECT_EQ(one.invalid_directory_symbols(), 1u);
+    EXPECT_EQ(one.locate(), kAapl);
+
+    MultiReplayer all;
+    for (const Msg& msg : {stock_directory(1, ""), stock_directory(2, " BAD"),
+                           stock_directory(kAapl, "AAPL"), add_order(1, 9, 'B', 1, "", 100)}) {
+        Message d;
+        ASSERT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), d).status, DecodeStatus::Ok);
+        all.on_message(d);
+    }
+    EXPECT_EQ(all.invalid_directory_symbols(), 2u);
+    EXPECT_EQ(all.symbol_count(), 1u);
+    EXPECT_EQ(all.find(1), nullptr);                    // no book for an unnamed stock...
+    EXPECT_EQ(all.unregistered_locate_messages(), 1u);  // ...so its add is counted and skipped
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 4.4: resolving the requested ticker from the feed
+// ---------------------------------------------------------------------------------------------
+
+TEST(Resolve, TickerListedAfterTheOpenIsStillResolved) {
+    // A new issue gets its Stock Directory entry during the day. Without stop_if the replay
+    // keeps looking, resolves it when the entry arrives, applies what was held for its locate,
+    // then everything after it.
+    const auto data = frames({
+        stock_directory(kAapl, "AAPL", 1),
+        system_event('Q', 2),
+        add_order(900, 1, 'B', 100, "NEWCO", 1'000'000, 3),  // before NEWCO's entry: held
+        stock_directory(900, "NEWCO", 4),
+        add_order(900, 2, 'B', 100, "NEWCO", 1'000'000, 5),
+    });
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("NEWCO");
+    const ReplayReport rep = replay(src, r, ReplayOptions{});
+    EXPECT_FALSE(rep.stopped_early);
+    ASSERT_EQ(r.locate(), 900u);
+    EXPECT_TRUE(r.book().contains(1));
+    EXPECT_TRUE(r.book().contains(2));
+    EXPECT_EQ(r.stats().applied_from_pending, 1u);
+    EXPECT_EQ(r.other_stock_messages(), 0u);
+}
+
+TEST(Resolve, MissingTickerIsOnlyKnownAtTheEndOfTheFeed) {
+    const auto data =
+        frames({stock_directory(kAapl, "AAPL", 1), system_event('Q', 2),
+                add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 3), system_event('C', 4)});
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("ZZZZ");
+    const ReplayReport rep = replay(src, r, ReplayOptions{});
+    EXPECT_EQ(rep.frames, 4u);  // read to the end: no early verdict
+    EXPECT_EQ(rep.final_status, FrameStatus::EndOfStream);
+    EXPECT_FALSE(rep.stopped_early);
+    EXPECT_FALSE(r.locate().has_value());
+}
+
+TEST(Resolve, ResolvedLocateIsCachedAndLaterDirectoryEntriesCannotMoveIt) {
+    Replayer r("AAPL");
+    feed(r, {stock_directory(kAapl, "AAPL"), stock_directory(77, "AAPL"),  // conflict: rejected
+             add_order(77, 1, 'B', 100, "AAPL", 1'000'000),
+             add_order(kAapl, 2, 'B', 100, "AAPL", 1'000'000)});
+    EXPECT_EQ(r.locate(), kAapl);
+    EXPECT_FALSE(r.book().contains(1));
+    EXPECT_TRUE(r.book().contains(2));
+}
+
+TEST(Resolve, FeedThatEndsEarlyIsDistinguishableFromAMissingTicker) {
+    auto data = frames({stock_directory(kAapl, "AAPL", 1)}, /*end_of_session=*/false);
+    data.push_back(0x00);  // half of a length prefix: the file was cut
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("MSFT");
+    const ReplayReport rep = replay(src, r, ReplayOptions{});
+    EXPECT_EQ(rep.final_status, FrameStatus::TruncatedLength);
+    EXPECT_FALSE(r.locate().has_value());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 4.5: filtering market events
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+Msg trading_action(std::uint16_t locate, std::string_view symbol, char state,
+                   std::string_view reason, std::uint64_t ts) {
+    return Msg().header('H', locate, ts).alpha(symbol, 8).ch(state).ch(' ').alpha(reason, 4);
+}
+}  // namespace
+
+TEST(Filter, TradingActionDecodesAndRejectsUnknownStates) {
+    const Msg m = trading_action(kAapl, "AAPL", 'H', "T1", 9);
+    ASSERT_EQ(m.bytes.size(), 25u);
+    Message d;
+    ASSERT_EQ(decode(Bytes(m.bytes.data(), m.bytes.size()), d).status, DecodeStatus::Ok);
+    const auto& t = std::get<StockTradingAction>(d);
+    EXPECT_EQ(t.header.stock_locate, kAapl);
+    EXPECT_EQ(trim_symbol(t.stock), "AAPL");
+    EXPECT_EQ(t.trading_state, 'H');
+    EXPECT_EQ(std::string(t.reason.begin(), t.reason.end()), "T1  ");
+
+    const Msg bad = trading_action(kAapl, "AAPL", 'Z', "", 9);
+    EXPECT_EQ(decode(Bytes(bad.bytes.data(), bad.bytes.size()), d).status, DecodeStatus::Malformed);
+}
+
+TEST(Filter, TradingStateFollowsTheSelectedStockOnly) {
+    Replayer r = aapl();
+    feed(r, {trading_action(kAapl, "AAPL", 'T', "", 1),    // start of day: not a resume
+             trading_action(kMsft, "MSFT", 'H', "T1", 2),  // other stock's halt: ignored
+             trading_action(kAapl, "AAPL", 'H', "T1", 3),
+             add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 4),  // orders may arrive in a halt
+             trading_action(kAapl, "AAPL", 'Q', "", 5), trading_action(kAapl, "AAPL", 'T', "", 6)});
+    const ReplayStats& s = r.stats();
+    EXPECT_EQ(s.trading_actions, 4u);
+    EXPECT_EQ(s.halts, 1u);
+    EXPECT_EQ(s.quotation_only, 1u);
+    EXPECT_EQ(s.resumes, 1u);
+    EXPECT_EQ(r.trading_state(), 'T');
+    EXPECT_EQ(r.other_stock_messages(), 1u);
+    EXPECT_TRUE(r.book().contains(1));
+}
+
+TEST(Filter, ExecutionDuringAHaltIsFlagged) {
+    Replayer r = aapl();
+    feed(r, {add_order(kAapl, 1, 'B', 100, "AAPL", 1'000'000, 1),
+             trading_action(kAapl, "AAPL", 'H', "T1", 2), executed(kAapl, 1, 10, 3)});
+    EXPECT_EQ(r.stats().executions_while_halted, 1u);
+    EXPECT_EQ(r.book().find(1)->quantity, 90u);  // still applied: ITCH says it happened
+}
+
+TEST(Filter, SystemEventsAreKeptWhateverStockIsSelected) {
+    const auto data = frames({system_event('O', 1), system_event('S', 2),
+                              stock_directory(kMsft, "MSFT", 3), system_event('Q', 4),
+                              system_event('M', 5), system_event('E', 6), system_event('C', 7)});
+    MemorySource src(Bytes(data.data(), data.size()));
+    Replayer r("AAPL");  // not even in this feed
+    replay(src, r, ReplayOptions{});
+    const auto& ev = r.feed().system_events();
+    ASSERT_EQ(ev.size(), 6u);
+    EXPECT_EQ(ev[0].code, 'O');
+    EXPECT_EQ(ev[2].code, 'Q');
+    EXPECT_EQ(ev[2].timestamp_ns, 4u);
+    EXPECT_EQ(ev[5].code, 'C');
+    EXPECT_EQ(r.phase(), MarketPhase::PostMarket);
+    EXPECT_EQ(r.other_stock_messages(), 0u);  // locate 0 is never "another stock"
+}
+
+TEST(Filter, HeldMessagesKeepTheirOrderAndPhase) {
+    // Add, partial execute, replace: all before AAPL's entry. Applied in order they rebuild the
+    // same book as if the entry had come first; out of order they would be unknown refs.
+    Replayer r("AAPL");
+    feed(r, {system_event('Q', 1), add_order(kAapl, 1, 'S', 100, "AAPL", 1'000'000, 2),
+             executed(kAapl, 1, 30, 3), replace(kAapl, 1, 2, 50, 1'000'100, 4),
+             add_order(kAapl, 3, 'B', 10, "AAPL", 1'000'200, 5)});  // crosses ask 1,000,100
+    EXPECT_EQ(r.pending().held(), 4u);
+    feed(r, {stock_directory(kAapl, "AAPL", 6)});
+    EXPECT_EQ(r.stats().problems(), 0u);
+    EXPECT_EQ(r.stats().applied_from_pending, 4u);
+    EXPECT_EQ(r.book().find(2)->quantity, 50u);
+    EXPECT_EQ(r.stats().executed_shares_e, 30u);
+    // The cross is labelled with the phase the message arrived in (regular hours).
+    EXPECT_EQ(r.stats().crossed[static_cast<int>(MarketPhase::RegularHours)], 1u);
+}
+
+TEST(Filter, HeldMessagesForOtherStocksAreDiscardedWhenTheyResolve) {
+    Replayer r("AAPL");
+    feed(r, {add_order(kMsft, 1, 'B', 100, "MSFT", 1'000'000), add_order(500, 2, 'B', 1, "X", 1),
+             stock_directory(kMsft, "MSFT")});  // MSFT resolves: its held add is not ours
+    EXPECT_EQ(r.pending_discarded(), 1u);
+    EXPECT_EQ(r.pending().held(), 1u);
+    feed(r, {stock_directory(kAapl, "AAPL")});  // AAPL resolves: everything else is dropped
+    EXPECT_EQ(r.pending_discarded(), 2u);
+    EXPECT_EQ(r.pending().held(), 0u);
+    EXPECT_EQ(r.book().order_count(), 0u);
+}
+
+TEST(Filter, PendingCapacityOverflowIsCounted) {
+    Replayer r("AAPL", /*pending_capacity=*/2);
+    feed(r, {add_order(kAapl, 1, 'B', 1, "AAPL", 100), add_order(kAapl, 2, 'B', 1, "AAPL", 100),
+             add_order(kAapl, 3, 'B', 1, "AAPL", 100)});
+    EXPECT_EQ(r.pending().held(), 2u);
+    EXPECT_EQ(r.pending().overflow(), 1u);
 }
