@@ -202,3 +202,433 @@ Write one entry per decision or optimization. Interviewers love this.
 - **Known limitations:** one ticker per run. `volume_at` and `depth` walk each level (fine at
   AAPL's book size; the week 3 level/pool redesign addresses it). Snapshots are by message count,
   not wall-clock time.
+
+### 2026-12-16: Replay API on `OrderBook`: explicit results, `replace`, no extra allocations
+- **Context:** the replay calls must stay apart from live matching, report every rejected
+  message precisely, and not allocate or copy more than the data structure needs.
+- **Mapping of the requested operations to the existing API (no duplicates):**
+  `insertPassive` -> `add_resting`; `reduceQuantity` -> `reduce`; `cancelOrder` and
+  `deleteOrder` -> the existing `cancel` (they are the same operation on this book);
+  `replaceOrder` -> new `replace`; `findOrder` -> `find`; `bestBid`/`bestAsk` -> the existing
+  `best_bid`/`best_ask`; `getDepth` -> `depth`. `modify` stays the *live* cancel-replace: it may
+  match, so replay never calls it.
+- **Choices:**
+  1. **One result enum, `OrderBook::ReplayResult`**, for `add_resting`, `reduce` and `replace`:
+     `Ok`, `Removed`, `UnknownId`, `DuplicateId`, `InvalidPrice`, `ZeroQuantity`,
+     `QuantityTooLarge`. Validation runs before any change, so a rejection leaves the book as it
+     was.
+  2. **Separation from matching:** the replay calls never reach `match()`; `add_resting` has its
+     own insert path instead of `add_limit`. Both families share the same levels and index, so a
+     replayed book can still be traded against in tests.
+  3. **`replace` reuses memory:** it `splice`s the existing list node to the back of the new level
+     (no node allocation, no copy, iterators stay valid) and re-keys the index entry with
+     `unordered_map::extract` / `insert` (no hash-node allocation). Only a brand-new price level
+     allocates a map node. Replace at the same price still goes to the back (loses priority).
+  4. **Fewer hash lookups:** `add_resting` uses one `try_emplace` for the duplicate check and the
+     insert (was `contains` + `operator[]`); `reduce` to zero erases through the iterator it
+     already found (was a second lookup through `cancel`).
+  5. **`find` returns `const Order*`** (no copy; valid until the next change to the book).
+     `depth` has an overload that fills a caller-owned vector, so periodic snapshots stop
+     allocating once the vector has capacity.
+- **Complexity** (n resting orders, L price levels on the side touched, k orders in one level):
+
+  | Operation | Time | Allocation |
+  | --- | --- | --- |
+  | `add_resting` | O(log L) map + O(1) avg hash | list node + hash node; map node only for a new level |
+  | `reduce` (partial) | O(1) avg | none |
+  | `reduce` (to zero), `cancel` | O(1) avg hash + O(log L) map find | none (frees node; frees level if empty) |
+  | `replace` | O(1) avg hash + O(log L) map (find old level, find/insert new) | none unless the new price is a new level |
+  | `find`, `contains` | O(1) avg | none |
+  | `best_bid`, `best_ask` | O(1) (`map::begin`) | none |
+  | `depth(side, d)` | O(d + orders in those d levels) | none with the out-parameter form once it has capacity |
+  | `volume_at` | O(log L + k) | none |
+  | `check_invariants` | O(n) average | none (error string only on failure) |
+
+  Space is O(n + L): per order one `std::list` node (24-byte `Order` + 2 pointers) and one hash
+  node (key + 24-byte `Locator` + next pointer) plus bucket array; per level one map node. The
+  `log L` map steps and the per-level walk in `depth`/`volume_at` are what the week 3 design
+  (price-indexed level array, cached level totals, intrusive lists in a pool) removes.
+
+### 2026-12-16: Background: one file, many books; tickers vs stock locates
+- **One file, many securities.** A TotalView-ITCH file is the whole Nasdaq feed for a day:
+  8,906 securities in the 30 Dec 2019 file, with their messages interleaved in time order. Each
+  security has its own, independent limit order book. An AAPL order can only rest in, execute
+  in, or be cancelled from AAPL's book; it can never touch the NVDA or MSFT book. A replay
+  must therefore route every order message to exactly one book.
+- **Ticker vs stock locate.** The ticker (`AAPL`) is the security's name: an 8-byte,
+  space-padded ASCII field. The stock locate is a 2-byte unsigned integer Nasdaq assigns to the
+  security for one trading day and announces in that day's Stock Directory (`R`) messages.
+  Every later message for the security (A/F/E/C/X/D/U, trades, halts, ...) carries only the
+  locate, at byte offset 1 of the common header; add messages also repeat the ticker.
+- **Why a number.** Hundreds of millions of messages a day (268.7 M in this file) are routed by
+  this field. A 16-bit integer is 2 bytes on the wire instead of 8, compares in one
+  instruction, and can index an array directly (65,536 slots), so routing costs one load
+  instead of hashing or comparing a string. It is the same idea as an exchange's internal
+  instrument id.
+- **Never hard-code a locate.** Locates are assigned per day and are not stable across days or
+  files. The code reads them from the file being replayed. In the 30 Dec 2019 file (from
+  `ob_itch_directory`, 2 s, stopping at the open): AAPL 13, AMZN 393, MSFT 5,291, NVDA 5,708,
+  TSLA 7,992 (8,906 symbols, locates 1..8,906). On this day they are simply the symbols in
+  alphabetical order (`A` = 1, `AA` = 2, ...), which is exactly why they move between days:
+  one listing or delisting shifts every later code.
+- **Isolation, checked on the real file:** `--ticker NVDA` resolves to 5,708 and applies 456,374
+  NVDA messages while skipping 268,279,490 messages of other stocks, with 0 unknown references,
+  0 invariant failures, never locked or crossed, and an empty book at the close. AAPL (13) and
+  MSFT (5,291) give the same clean result.
+
+### Step 4.1: decoding Stock Directory (`R`) messages
+- `decode()` (stage 1) already decodes `R` (39 bytes): stock locate is a big-endian `u16` at
+  offset 1, the Stock field is `alpha<8>` at offset 11, followed by market category, financial
+  status, round lot size, and the rest of the spec's fields (`StockDirectory` in `itch.hpp`).
+- `trim_symbol()` removes the right padding (`"AAPL    "` -> `"AAPL"`); `normalize_ticker()`
+  trims and upper-cases what a user types so the two compare equal.
+- `StockDirectoryIndex` maps symbol -> locate (first entry wins, duplicates counted).
+- `ob_itch_directory FILE [SYMBOL ...] [--csv FILE] [--full-day]` prints a day's mapping. It
+  stops at the market open (System Event `Q`), when every listed security already has its
+  entry, so it reads only the first few million messages.
+- Test `Ticker.StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded` uses locate 5,291
+  (`0x14AB`) so a one-byte or little-endian read would fail.
+
+### 2026-12-16: Stock symbol filtering and an all-symbols mode
+- **Context:** replay must work for any ticker given on the command line, never assume AAPL's
+  locate (13 in this file), and optionally rebuild every stock at once.
+- **Choice and why:**
+  1. **Split the per-stock logic from the filtering.** `SymbolBook` = one `OrderBook` + its
+     counters; it applies whatever message it is handed. `FeedState` tracks what every mode
+     needs (Stock Directory, market phase, timestamp). `Replayer` (one ticker) and
+     `MultiReplayer` (all stocks) only decide which `SymbolBook` a message goes to.
+  2. **Resolve by stock locate from the file.** The ticker is normalised (`normalize_ticker`:
+     trim, upper-case, 1 to 8 printable ASCII) and compared with `trim_symbol` of each `R`
+     message's padded 8-byte Stock field. The first matching entry sets the locate. Messages
+     before that entry, and every message with another locate, never reach the book (counted as
+     `other_stock_messages`). Locate 0 is market-wide and never routed to a book.
+  3. **Unknown ticker.** Superseded by step 4.4 below: the run no longer stops at the open by
+     default.
+  4. **All symbols: array dispatch.** Stock locate is 16-bit, so `MultiReplayer` keeps
+     `vector<unique_ptr<SymbolBook>>` with 65,536 slots (512 KB of pointers) and routes each
+     message with one index, no hash or string compare. A book is created on its `R` message; a
+     second `R` for a used locate is counted and ignored, and messages for a locate with no
+     entry are counted and skipped.
+- **Result (real file, local only):** `--ticker aapl` resolves to locate 13 and gives exactly
+  the stage 2 numbers; `--ticker Msft` resolves to locate 5,291 (1,221,477 messages, 0 problems,
+  never locked or crossed, 0 orders left at the close); `--ticker AAPX` stops at the open after
+  6.7 M frames (1.7 s) and suggests `AA`, `AAAU`, `AAL`, ... Exit codes 0, 0, 3.
+- **Known limitations:** the all-symbols run holds every stock's live orders in memory at once
+  (each order costs a list node plus a hash node); its full-day numbers are still to be
+  recorded here.
+
+### 2026-12-16: Step 4.2: normalising fixed-width symbols (`normalize_symbol`)
+- **Why it is needed.** ITCH alpha fields are fixed width, left-justified and right-padded with
+  spaces, so AAPL arrives as the 8 bytes `"AAPL    "`. A user, a config file or another data
+  source says `"AAPL"`. Compared byte for byte the two differ in length and content, so `==`
+  is false; as `unordered_map` keys they hash to different buckets, so a lookup with one form
+  never finds an entry stored with the other. The failure is silent: the replay would just
+  report "ticker not found" or, worse, build an empty book. The fix is one canonical form,
+  padding removed, used everywhere a symbol is stored or compared.
+- **What it does.** `normalize_symbol(const Symbol&)` returns `{symbol, status}`. The symbol is
+  a `string_view` into the 8-byte field (no allocation) with the trailing spaces removed:
+  `"AAPL    "` -> `"AAPL"`, `"ABCDEFGH"` (no padding) unchanged. Because it views its input,
+  the field must outlive the result (ASan caught a test that broke this with a temporary).
+- **Explicit handling of bad fields.** Instead of guessing, it returns a status and an empty
+  symbol: `Empty` (all spaces), `LeadingSpace` (not left-justified), `EmbeddedSpace` (text
+  after the padding started, `"AB  CD  "`), `InvalidCharacter` (outside printable ASCII
+  `!`..`~`: NUL padding, tabs, DEL, UTF-8 bytes). Valid symbols keep the punctuation real
+  listings use; in this file 605 of 8,906 have one: `-` (485, preferred shares such as
+  `ABR-A`), `.` (46, `AGM.A`), `+` (43, `ACEL+`), `=` (27), `*` (8), `^` (3). None has an inner
+  space.
+- **Where bad fields go.** `StockDirectoryIndex::add` now returns `Added`, `Duplicate` or
+  `InvalidSymbol` and never registers an invalid one; `ob_itch_stats` reports the count (and
+  exits 2 if it is not 0), `ob_itch_directory` prints the first few, and both replayers count
+  them and never create or route to a book for a stock they cannot name.
+  `StockDirectoryIndex::locate` also ignores right padding in its argument, so `"AAPL    "`
+  finds AAPL. User input goes through `normalize_ticker` (trim, upper-case, same character
+  rule), so both sides reach the same form.
+- **Real file:** 0 invalid Stock fields in the 30 Dec 2019 directory (8,906 entries).
+
+### 2026-12-16: Step 4.3: `SymbolDirectory` (replaces `StockDirectoryIndex`)
+- **Context:** stage 1's `StockDirectoryIndex` was a one-way `symbol -> locate` map that kept the
+  first entry for a symbol and called every other case a "duplicate". It is renamed and extended
+  rather than duplicated (`include/orderbook/symbol_directory.hpp`).
+- **Data structures:** `std::unordered_map<std::string, std::uint16_t>` (ticker -> locate) and
+  `std::unordered_map<std::uint16_t, std::string>` (locate -> ticker). The reverse map is what
+  lets a conflict be detected (a second symbol claiming a used locate) and lets reports and the
+  all-symbols mode name a stock from the locate a message carries.
+- **Operations** (snake_case, as in the rest of the code):
+
+  | Requested | Here | Missing entry |
+  | --- | --- | --- |
+  | `registerSymbol(symbol, locate)` | `register_symbol(symbol, locate)`, `add(const StockDirectory&)` | - |
+  | `getLocate(symbol)` | `locate(symbol)` | `std::nullopt` |
+  | `getSymbol(locate)` | `symbol(locate)` (a `string_view` into the directory) | `std::nullopt` |
+  | `containsSymbol(symbol)` | `contains(symbol)` | `false` |
+  | `clear()` | `clear()` | - |
+
+- **Duplicates and conflicts are explicit** (`RegisterResult`): `Added`; `AlreadyRegistered`
+  (same pair again, harmless); `SymbolConflict` (symbol already has another locate);
+  `LocateConflict` (locate already has another symbol); `InvalidSymbol` (empty, over 8,
+  space or non-printable); `InvalidLocate` (0, reserved for market-wide messages). Anything but
+  `Added` leaves both maps untouched, so they always mirror each other exactly. The replayers
+  create or select a book only on `Added`: a stock whose identity is ambiguous never gets
+  messages, and two stocks can never share a book.
+- **Complexity.** A hash-map lookup hashes the key (O(k) for a k-character symbol, k <= 8, so
+  effectively constant) and then searches one bucket. With a reasonable hash and the load
+  factor kept at or below 1 by rehashing, a bucket holds O(1) entries on average, so
+  `locate`, `symbol`, `contains` and `register_symbol` are O(1) average. The worst case is
+  O(n) when many keys collide in one bucket, which needs adversarial keys. Insertion is
+  amortised O(1): an occasional rehash is O(n) but happens geometrically rarely. Symbols fit
+  `std::string`'s small-string buffer, so making a lookup key does not allocate. Memory is O(n)
+  for n symbols (two nodes per symbol, about 9,000 per day). None of this is on the per-order
+  hot path: the replayers resolve the locate once and then route by the 16-bit locate (an
+  integer compare, or a direct array index in `MultiReplayer`).
+- **Reset per trading day.** `ReplaySink::reset()` clears the directory, phase, counters and
+  books; `replay()` calls it first because one source is one trading day and its locates mean
+  nothing for another day. A test replays two days where locate 13 is AAPL on day 1 and AAL
+  on day 2, and checks nothing from day 1 survives.
+
+### 2026-12-16: Step 4.4: ticker from the command line, resolved once, reported missing late
+- `ob_itch_replay FILE --ticker AAPL|NVDA|MSFT|...` normalises the argument, stores it in the
+  `Replayer`, and resolves it when its Stock Directory message is `Added` to the directory.
+- **Cached identifier.** After resolution the replayer holds the 16-bit locate; each of the
+  268.7 M messages is routed by `h.stock_locate != locate` (one integer compare). The string is
+  compared only for `R` messages (8,906 per day), never per order event.
+- **No premature "missing".** Earlier the tool stopped at the market open (System Event `Q`)
+  if the ticker was still unknown. That is a guess: a security listed during the day gets its
+  directory entry then. The default is now to read the whole feed and report a missing ticker
+  only at the end, when no more directory messages can arrive. `--stop-at-open` keeps the
+  quick behaviour as an explicit choice.
+- **Clear errors, nonzero exit.** The reason is printed on stderr and kept distinct:
+  not in the feed after a full read (exit 3); not in the first N frames with `--limit`
+  (exit 3, "more may follow"); not by the open with `--stop-at-open` (exit 3); the feed ended
+  early, truncated or a gzip error (exit 2). Similar symbols are suggested in each case.
+
+### 2026-12-16: Step 4.5: filtering market events
+- **Pipeline** (the "replay engine" of the step is `SymbolBook`, which owns the `OrderBook`):
+  `replay()` reads frames in feed order -> `decode()` -> `Replayer::on_message` (filter) ->
+  `SymbolBook::apply` -> `OrderBook`. Nothing is reordered or batched, so the book sees the
+  feed's own order.
+- **Market-wide first, independent of the filter.** System Event (`S`, locate 0) and Stock
+  Directory (`R`) messages go to `FeedState` before any stock filtering. Every System Event
+  is kept with its time (`'O'` start of messages, `'S'` system hours, `'Q'` market open, `'M'`
+  close, `'E'`, `'C'` end of messages); `Q`/`M` set the market phase used to label
+  locked/crossed counts. A message with locate 0 is never counted as "another stock".
+- **Stock-specific: read locate, compare, skip or forward.** Once resolved, the cached 16-bit
+  locate is compared with each message's locate; others are counted and skipped, matches go
+  to `SymbolBook::apply`: A/F `add_resting`, E/C/X `reduce`, D `cancel`, U `replace`.
+- **`H` (Stock Trading Action) is now decoded** (25 bytes: Stock at 11, Trading State at 19,
+  Reserved at 20, Reason at 21; a state other than `H`/`P`/`Q`/`T` is Malformed). The
+  selected stock's book tracks its state and counts halts, pauses, quotation-only periods and
+  resumes. Orders may be entered and cancelled during a halt, so the book keeps applying them;
+  an execution while halted or paused is applied (ITCH says it happened) but flagged.
+- **Messages before their stock's directory entry.** Previously they were dropped, which would
+  lose history: an add dropped there turns every later execute/delete of it into an "unknown
+  ref". Now a message whose locate has no entry yet is held (`PendingMessages`, per locate,
+  in arrival order, with the market phase it arrived in). When the entry arrives: for the
+  selected ticker the held messages are applied first, in order, then the stream continues;
+  for another stock they are dropped and counted. The buffer is bounded (1,000,000 messages by
+  default); overflow is counted and makes the run's exit code nonzero. A locate that the
+  directory already gives to another stock is skipped at once, never held.
+
+### 2026-12-16: Step 4.6: component responsibilities
+- **Target:** NASDAQ ITCH file -> Streaming Reader -> ITCH Parser -> Symbol Directory / Stock
+  Filter -> Replay Engine -> OrderBook, with Nasdaq-specific logic kept out of `OrderBook`.
+- **What already matched:** the reader (`itch_stream.hpp`), the parser (`itch.hpp`), the
+  directory (`symbol_directory.hpp`) and the book were separate, and `order_book.hpp` includes
+  only `types.hpp`: the `orderbook` library builds and its tests run without zlib or any ITCH
+  header.
+- **What was mixed, and the fix:** `itch_replay.hpp` held the filter, the per-stock engine,
+  the pending buffer, feed state and the driver in one 380-line file, under names that did not
+  say which role each played. Split by role, behaviour unchanged:
+  - `replay_engine.hpp/.cpp`: `ReplayEngine` (was `SymbolBook`), `ReplayStats`, `Execution`,
+    `to_ticks`. The **Adapter**: it adapts the ITCH message interface to the `OrderBook`
+    interface (A/F -> `add_resting`, E/C/X -> `reduce`, D -> `cancel`, U -> `replace`,
+    Price(4) -> ticks, order ref -> `OrderId`). It is a concrete class: there is one protocol, so
+    an abstract "feed adapter" interface would be an abstraction with a single implementation.
+  - `stock_filter.hpp/.cpp`: `StockFilter` (was `ReplaySink`), `SingleStockFilter` (was
+    `Replayer`), `AllStocksFilter` (was `MultiReplayer`), `FeedState`, `PendingMessages`. The
+    one interface kept (`StockFilter`) has two real implementations and lets `replay()` drive
+    either.
+  - `itch_replay.hpp/.cpp`: only `replay()`, the driver connecting reader -> parser -> filter.
+  - `normalize_ticker` moved next to `SymbolDirectory`; the shared `header_of` helper became the
+    parser's `message_header()`.
+  - `OrderBook` comments no longer describe its calls in ITCH terms; they point to
+    `ReplayEngine` for the mapping.
+- **Not changed:** no new layers or interfaces beyond the split; same tests (134) pass; the
+  real-file AAPL replay gives identical numbers.
+
+### 2026-12-16: Step 4.7: end-to-end stock filtering tests (`tests/stock_filter_test.cpp`)
+- **Core scenario:** `R AAPL=42`, `R NVDA=87`, `A AAPL #1001 100`, `A NVDA #1002 500`,
+  `E 30 from #1001`, `X 50 from #1002`. Replaying AAPL leaves exactly one live order, #1001 at
+  70 shares, and no #1002. The stream is also fed one message at a time and the AAPL book (order
+  count plus full bid and ask depth) is compared before and after every NVDA message; the
+  execution listener fires only for locate 42. NVDA replay of the same bytes is the mirror image.
+- **Edge cases covered:** padded symbols on the wire and from the user, 1-char and full 8-char
+  tickers, unknown tickers (nothing resolves, nothing is touched), invalid tickers rejected before
+  replay, orders with no directory entry held (not applied) and replayed once the entry arrives,
+  duplicate directory entries, conflicting mappings (first mapping wins, both conflicts counted),
+  locates reassigned between two replay sessions (AAPL and NVDA codes swapped on day 2),
+  system events taking the market-wide path once (single and all-stocks filters).
+- **Interleaving property test:** 3,000 random A/D/U/E events for three stocks (fixed seed).
+  Each stock's book after the mixed stream must equal its book after a stream containing only
+  its own events, and the `AllStocksFilter` result for every stock.
+- All replays use a 5-byte chunked `MemorySource` and `check_every = 1`, so frame reassembly and
+  book invariants are checked on every message. 150 tests pass under GCC, GCC+ASan/UBSan and
+  Clang.
+
+### 2026-12-16: Step 4.8: multi-symbol replay (memory, scaling, parallelism)
+- **Already in place:** `AllStocksFilter` (`--all-symbols`) keeps one independent `ReplayEngine`
+  (and so one `OrderBook`) per stock locate and routes each stock message by its header locate.
+  It is sequential. Step 4.7's interleaving test checks that every book built from the mixed
+  stream equals the same stock replayed alone.
+- **Container: `vector<unique_ptr<ReplayEngine>>` indexed by locate, not
+  `unordered_map<uint16_t, OrderBook>`.** The key is a 16-bit integer assigned densely
+  (1..8906 here), so a direct-address table is the simplest hash: one array index per message,
+  no hashing or probing, and at most 65,536 slots (512 KiB of pointers). `unique_ptr` keeps each
+  book at a fixed address, so references and the per-book index stay valid as books are added.
+  An `unordered_map` would also work, but would add a hash and a probe to every message.
+- **Memory, measured** (GCC 13 / libstdc++, 64-bit):
+  - Per resting order, about 115 B of heap: one `std::list` node (32 B `Order` + 16 B links) and
+    one `unordered_map` index node (8 B key + 24 B locator + 8 B link), plus bucket array. Malloc
+    headers bring it to roughly 140-150 B in RSS.
+  - Per price level: one `std::map` node holding an empty `std::list`, about 80 B.
+  - Per stock: `sizeof(ReplayEngine)` = 2,520 B (mostly `ReplayStats` counters); 8,906 stocks
+    cost about 22 MB even with empty books.
+  - Real file (throwaway scan of A/F/E/C/X/D/U over all 268.7 M frames): **peak 1,924,078 live
+    orders at 15:56**, 414,433 at the open, 0 at the end. 8,892 stocks have orders. The largest
+    single-stock peak is 37,068 (AMZN), the median is 120 and the 99th percentile is 1,922.
+  - Measured all-symbols replay of the first 100 M frames (to 11:07, 1.76 M orders resting):
+    **max RSS 304 MB**, 95 s, one core. The day's peak should land near 0.33 GB. Memory is
+    O(live orders + levels + stocks), independent of the number of messages.
+- **Scaling:** each message costs O(1) average for the index plus O(log L) for the level map.
+  Throughput in the single-threaded run was about 1.05 M messages per second. A read and decode
+  of the whole file alone takes about 63 s, and the all-symbols replay about 4 minutes, so roughly
+  three quarters of the time is book work. Load is very skewed: QQQ alone had 1.13 M messages
+  in the first 100 M frames, and SPY, IWM, TQQQ and AMD between 0.6 and 0.9 M each.
+- **Parallelism (not implemented; sequential correctness comes first):**
+  - Stocks are independent. Order refs are unique for the day and `U` keeps the stock, so no
+    message touches two books. Sharding by locate gives identical per-book results, provided
+    each book still sees its messages in feed order.
+  - Shape: one reader thread (gunzip, framing, decode, directory, system events) feeding N
+    workers, each owning a fixed set of locates, through single-producer single-consumer queues
+    carrying batches of decoded messages. Each worker owns its books, stats and pending buffer, so
+    the books need no locks. System events go to every worker in stream order.
+  - Shard assignment: `locate % N` is unbalanced given the skew above. Better: assign by
+    expected message count (the previous day's count, or a re-balance when a book is idle).
+  - Limits: gunzip is single-threaded and sets the floor (about 63 s of the run), so a
+    replay-plus-books speed-up tops out near 4x however many workers are added (Amdahl). A
+    pre-decompressed file or a parallel inflate would lift it.
+  - Cross-book views (a market-wide snapshot at time T, top-N totals) need a barrier: the reader
+    inserts a marker into every queue and the snapshot is taken when all workers reach it.
+
+### 2026-12-16: Step 5: historical replay application (`ob_itch_replay`)
+- **Kept:** the app stays `apps/itch_replay.cpp` built as `ob_itch_replay`, the same
+  `apps/<name>.cpp` -> `ob_<name>` convention as `ob_itch_stats` and `ob_itch_directory`.
+  Streaming (GzipFileSource + FrameReader, 1 MiB buffer), the stage 1 decoder, sequential
+  replay, the final summary and the CMake target were already in place.
+- **Added to the library** (all usable without the CLI, and tested):
+  - `ReplayEngine` names every problem it counts (`ReplayProblem`, `BookProblem`: kind, message
+    type, time, locate, ref, symbol) and reports it to an optional listener. `StockFilter`
+    gained `problem_count()` and the filters a `problem_listener`.
+  - `ReplayOptions`: `on_decode_error` (frame number, type byte, length, status, reason),
+    `stop_on_error` (strict), `snapshot_times_ns` + `on_snapshot_time`, `progress_every` +
+    `on_progress`. `ReplayReport`: `replay_problems`, `stopped_on_error` + `stop_reason`,
+    `snapshots_taken` / `snapshots_missed`, `complete()`.
+  - `parse_time_of_day` / `format_time_of_day`.
+- **Snapshot-time semantics:** the snapshot for T is the book after every message stamped
+  <= T, taken just before the first message stamped after T. A time after the last message is
+  taken at the end only if the whole feed was read; after `--limit`, a stop or an error it is
+  reported as missed, because the book at T is unknown.
+- **Strict mode** stops at the first malformed frame, the first message counted as a replay
+  problem, or the first failed invariant check. Without it these are counted and the replay
+  carries on, so a whole day can be audited in one pass. Truncated or corrupt input always
+  ends the replay (nothing after it can be framed) and exits 2.
+- **Real file:** `--ticker AAPL --strict --depth 10 --snapshot-times 09:30,12:00,16:00` exits 0
+  in 70 s. AAPL had 835 orders resting at 09:30 (best 289.53 / 289.74), 21,657 at 12:00
+  (290.45 / 290.49) and 27,106 at 16:00 (291.63 / 291.73). Peak memory 11.5 MB. A file cut
+  to 3 MB exits 2 with "unexpected end of file" on stderr.
+
+### 2026-12-16: Step 7: order book snapshots (`book_snapshot.hpp`)
+- **Before or after?** A snapshot for T is the book **after** every message stamped <= T and
+  before any message stamped > T. The driver takes it when the first message stamped after T
+  arrives (from any stock, so a quiet stock still gets its snapshot on time), or at the end of
+  a complete feed. Chosen because "the book at 09:30" should include an event stamped exactly
+  09:30:00.000000000; the snapshot also records the stock's last update time, so the gap to T
+  is visible (AAPL: 09:29:59.999343538 for the 09:30 snapshot).
+- **Time source:** only decoded ITCH timestamps (ns since midnight, Eastern). `--snapshot-times`
+  accepts 24-hour and AM/PM forms; both become ITCH-scale nanoseconds.
+- **Trading date:** ITCH messages have none. Taken from the Nasdaq file name (`MMDDYYYY.` prefix,
+  validated as a calendar date) or `--date YYYY-MM-DD`; a warning if neither gives one.
+- **Fields:** trading date, snapshot time, kind (time / every), symbol, locate, last update,
+  best bid and ask, spread (ask - bid; negative if crossed), live orders total and per side,
+  levels and total shares per side (`OrderBook::side_summary`, O(orders on the side), computed
+  at snapshot time so the update paths keep no extra counters), and the top N levels (price,
+  shares, orders).
+- **CSV:** changed from one row per level (step 5) to one row per snapshot, with `depth` groups
+  of bid and ask columns, so a snapshot's summary and levels sit on one line. Prices are exact
+  dollar strings (`format_price`), never floating point.
+- **Real file**, AAPL 2019-12-30 (`--snapshot-times "09:30 AM,12:00 PM,04:00 PM"`):
+
+  | time | best bid | best ask | spread | live orders | bid shares | ask shares |
+  |---|---|---|---|---|---|---|
+  | 09:30 | 289.53 | 289.74 | 0.21 | 835 | 20,266 | 63,201 |
+  | 12:00 | 290.45 | 290.49 | 0.04 | 21,657 | 1,487,047 | 528,273 |
+  | 16:00 | 291.63 | 291.73 | 0.10 | 27,106 | 2,177,901 | 1,126,043 |
+
+### 2026-12-16: Step 8: replay statistics
+- **Three message levels, kept apart and checked:** decoded messages (every frame that decoded)
+  = market-wide (Stock Directory and every locate-0 message: System Event, ...) + other stocks
+  (skipped) + held for a stock never resolved + the selected stock's messages. The summary
+  prints `check: parts add up to decoded messages: yes`, computed from independent counters,
+  so a routing bug shows up as `NO`. The stock's messages split into **order book
+  modifications** (A/F/E/C/X/D/U that changed the book, counted by the engine when the
+  `OrderBook` call succeeds) and messages with no book change (H, trades, NOII, rejected).
+- **Operations:** received -> applied for adds, executions, cancellations, deletions and
+  replacements (`ReplayStats::executions`, `partial_cancels` are new; adds, deletes and
+  replaces existed).
+- **Live orders:** peak (with the timestamp of the message that first reached it) and final.
+  The engine updates the peak only after a modification, an O(1) compare. `AllStocksFilter`
+  keeps a running total over all books from each apply's order-count delta, so its peak is the
+  true market-wide peak, not a sum of per-stock peaks reached at different times.
+- **Performance:** `std::chrono::steady_clock` around `replay()` (gunzip, framing, decoding,
+  filtering and book updates; opening the file and printing are outside). Rates are this run's
+  counts divided by this run's duration; nothing is estimated.
+- **Real file** (device VM, one core):
+  - `--ticker AAPL`: 268,744,780 decoded = 8,916 market-wide + 267,216,000 other stocks +
+    1,519,864 AAPL; 1,512,179 modifications; peak 27,110 live orders at 15:59:58.236, 0 at the
+    end; 0 unknown refs, 0 invariant violations; 70.7 s, 3.80 M decoded messages/s.
+  - `--all-symbols --limit 30000000` (to 09:50): 28,553,040 modifications; peak 1,703,856
+    live orders at 09:40:27; 20.6 s, 1.45 M decoded messages/s (1.38 M book modifications/s).
+
+### 2026-12-16: Step 9: comprehensive tests
+- Every listed unit case was already covered; `docs/testing.md` maps each to its tests.
+- New `tests/replay_scenarios_test.cpp`: 5 deterministic ITCH sequences with hand-checked final
+  books through the full pipeline, including the brief's example verbatim.
+- New `tests/itch_data_test.cpp` (`itch_data_tests`): a whole AAPL day from the real file.
+  Built always; skips without the file; registered with ctest only with `-DOB_DATA_TESTS=ON`
+  (label `data`). 7/7 pass on 2019-12-30 in 80 s. `docs/testing.md` explains why internal
+  consistency is not proof of historical accuracy.
+
+### 2026-12-16: Steps 10-11: README section and code-quality review
+- README: the market-data material is now one section, "Historical Market Data Replay"
+  (motivation, terms, ITCH overview, message types, replay vs matching, locate filtering,
+  architecture diagram, build/replay, data download, real AAPL output and results, snapshots,
+  error handling, testing, complexity, limitations, future optimisations). Every number in it
+  comes from a run recorded in this file or in docs/testing.md.
+- Review of the branch against the step 11 list (clang-tidy bugprone/performance checks plus
+  a manual pass). Fixed:
+  - `[[nodiscard]]` on `OrderBook::add_resting`, `reduce` and `replace`: a `ReplayResult` can no
+    longer be dropped silently. 32 test call sites that ignored it now assert `Ok`; 3 that
+    deliberately accept any result say so with `(void)`.
+  - `ReplayEngine` kept raw pointers to the caller's message header and problem listener after
+    `apply()` returned (never read, but dangling). A scope guard now clears them on every exit.
+  - Scenario tests built prices from `double` literals; replaced with an integer
+    dollars-and-cents helper, so no price in the code base passes through floating point.
+  - `snapshot_csv_row` built each row from ~40 temporary strings; it now appends into one
+    reserved buffer (clang-tidy performance-inefficient-string-concatenation).
+- Checked, no change needed: RAII for every resource (`GzipFileSource`, `FILE*` via
+  `unique_ptr`, books via `unique_ptr`); no stock identifiers in library or app code (test
+  fixtures and the recorded-value test only); `double` only for timing; streaming input; replay
+  never calls `match()`; no threads; output does not depend on hash iteration order
+  (`suggest()` sorts; books are visited in locate order). Backward compatibility: existing
+  `OrderBook` and `replay()` signatures unchanged; `--snapshot-csv` still accepted; the snapshot
+  CSV layout changed in step 7 (documented); `StockFilter` gained `problem_count()`, which only
+  affects implementations outside this repo (there are none).

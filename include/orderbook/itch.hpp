@@ -86,15 +86,41 @@ class BigEndianReader {
 // ---------------------------------------------------------------------------------------------
 using Symbol = std::array<char, 8>;
 
-// Symbol without its right padding, e.g. "AAPL    " -> "AAPL". Views into `s`.
+// Symbol without its right padding, e.g. "AAPL    " -> "AAPL". Views into `s`. Trims only; it
+// does not validate (see normalize_symbol).
 std::string_view trim_symbol(const Symbol& s);
+
+// Why normalise: the Stock field is fixed width, so "AAPL" arrives as "AAPL    " (8 bytes).
+// Compared byte for byte, "AAPL    " != "AAPL", and as hash-map keys they hash differently, so a
+// lookup with one form never finds an entry stored with the other. Every symbol is therefore
+// stored and compared in one canonical form: padding removed.
+enum class SymbolStatus : std::uint8_t {
+    Ok,
+    Empty,             // all 8 bytes are spaces
+    LeadingSpace,      // not left-justified (the spec says alpha fields are left-justified)
+    EmbeddedSpace,     // a non-space byte after the padding started, e.g. "AB  CD  "
+    InvalidCharacter,  // a byte outside printable ASCII '!'..'~' (NUL, control, >= 0x7f)
+};
+
+struct NormalizedSymbol {
+    std::string_view symbol;  // trimmed symbol (views the input); empty unless status == Ok
+    SymbolStatus status = SymbolStatus::Empty;
+    bool ok() const { return status == SymbolStatus::Ok; }
+};
+
+// Validates a fixed-width Stock field and removes its right padding: "AAPL    " -> "AAPL".
+// Real symbols use upper-case letters plus a few punctuation marks ("AGM.A", "ABR-A", "ACEL+",
+// "AAN=") and never an inner space, so anything else is reported, not guessed at.
+NormalizedSymbol normalize_symbol(const Symbol& s);
+
+const char* symbol_status_name(SymbolStatus s);
 
 // Common prefix of every ITCH 5.0 message (offsets 0..10).
 struct Header {
-    char type = 0;                     // offset 0
-    std::uint16_t stock_locate = 0;    // offset 1
-    std::uint16_t tracking_number = 0; // offset 3
-    std::uint64_t timestamp_ns = 0;    // offset 5, 6 bytes, nanoseconds since midnight
+    char type = 0;                      // offset 0
+    std::uint16_t stock_locate = 0;     // offset 1
+    std::uint16_t tracking_number = 0;  // offset 3
+    std::uint64_t timestamp_ns = 0;     // offset 5, 6 bytes, nanoseconds since midnight
 };
 
 struct SystemEvent {  // 'S', 12 bytes
@@ -126,9 +152,9 @@ struct AddOrder {  // 'A' (36 bytes) or 'F' (40 bytes, adds MPID attribution)
     Side side = Side::Buy;  // 'B' -> Buy, 'S' -> Sell; anything else is malformed
     std::uint32_t shares = 0;
     Symbol stock{};
-    std::uint32_t price = 0;  // Price(4)
-    bool has_attribution = false;           // true for 'F'
-    std::array<char, 4> attribution{};      // MPID, only meaningful for 'F'
+    std::uint32_t price = 0;            // Price(4)
+    bool has_attribution = false;       // true for 'F'
+    std::array<char, 4> attribution{};  // MPID, only meaningful for 'F'
 };
 
 struct OrderExecuted {  // 'E', 31 bytes. Executes at the order's resting (display) price.
@@ -170,6 +196,16 @@ struct OrderReplace {
     std::uint32_t price = 0;   // new display price, Price(4)
 };
 
+// 'H', 25 bytes. Trading state of one stock: halted, paused, quotation only, or trading.
+// Sent for every stock at the start of the day and again whenever the state changes.
+struct StockTradingAction {
+    Header header;
+    Symbol stock{};
+    char trading_state = 0;  // 'H' halted, 'P' paused, 'Q' quotation only, 'T' trading
+    char reserved = 0;
+    std::array<char, 4> reason{};  // e.g. "T1  " news pending; spaces when trading
+};
+
 // A message type the spec defines but this stage does not decode field by field (trades, crosses,
 // NOII, halts, ...). Its length is still checked against the spec; only the header is decoded.
 struct OtherMessage {
@@ -178,7 +214,7 @@ struct OtherMessage {
 
 using Message = std::variant<std::monostate, SystemEvent, StockDirectory, AddOrder, OrderExecuted,
                              OrderExecutedWithPrice, OrderCancel, OrderDelete, OrderReplace,
-                             OtherMessage>;
+                             StockTradingAction, OtherMessage>;
 
 // ---------------------------------------------------------------------------------------------
 // Decoding
@@ -204,5 +240,8 @@ const char* message_name(char type);
 
 // Decodes one message payload. On a non-Ok result `out` is left as std::monostate.
 DecodeResult decode(Bytes payload, Message& out);
+
+// The common header of a decoded message, or nullptr for std::monostate.
+const Header* message_header(const Message& m);
 
 }  // namespace ob::itch

@@ -1,200 +1,110 @@
 #include "orderbook/itch_replay.hpp"
 
-#include <type_traits>
-#include <utility>
-#include <variant>
+#include <cinttypes>
+#include <cstdio>
+#include <string>
 
 namespace ob::itch {
 
-namespace {
-
-const Header* header_of(const Message& m) {
-    return std::visit(
-        [](const auto& msg) -> const Header* {
-            if constexpr (std::is_same_v<std::decay_t<decltype(msg)>, std::monostate>) {
-                return nullptr;
-            } else {
-                return &msg.header;
+std::optional<std::uint64_t> parse_time_of_day(std::string_view t) {
+    // 12-hour form: "4:00 PM", "09:30AM", "12:00 pm".
+    if (t.size() > 2) {
+        const char a = static_cast<char>(t[t.size() - 2] | 0x20);
+        const char m = static_cast<char>(t[t.size() - 1] | 0x20);
+        if ((a == 'a' || a == 'p') && m == 'm') {
+            std::string_view clock = t.substr(0, t.size() - 2);
+            if (!clock.empty() && clock.back() == ' ') clock.remove_suffix(1);
+            const auto ns = parse_time_of_day(clock);
+            constexpr std::uint64_t kHour = 3'600'000'000'000;
+            if (!ns || *ns < kHour || *ns >= 13 * kHour) return std::nullopt;  // 1:00 to 12:59
+            const std::uint64_t hour = *ns / kHour;
+            const std::uint64_t rest = *ns % kHour;
+            const std::uint64_t h24 = (hour % 12) + (a == 'p' ? 12 : 0);
+            return h24 * kHour + rest;
+        }
+    }
+    // Reads exactly two digits at t[pos].
+    auto two = [&](std::size_t pos) -> std::optional<std::uint64_t> {
+        if (pos + 2 > t.size() || t[pos] < '0' || t[pos] > '9' || t[pos + 1] < '0' ||
+            t[pos + 1] > '9') {
+            return std::nullopt;
+        }
+        return std::uint64_t(t[pos] - '0') * 10 + std::uint64_t(t[pos + 1] - '0');
+    };
+    // "9:30" is accepted as 09:30.
+    std::string padded;
+    if (t.size() >= 2 && t[1] == ':') {
+        padded = "0" + std::string(t);
+        t = padded;
+    }
+    const auto h = two(0);
+    if (!h || t.size() < 5 || t[2] != ':') return std::nullopt;
+    const auto m = two(3);
+    if (!m || *m > 59) return std::nullopt;
+    std::uint64_t sec = 0, frac_ns = 0;
+    if (t.size() > 5) {
+        if (t[5] != ':') return std::nullopt;
+        const auto sv = two(6);
+        if (!sv || *sv > 59) return std::nullopt;
+        sec = *sv;
+        if (t.size() > 8) {
+            if (t[8] != '.' || t.size() == 9 || t.size() > 18) return std::nullopt;
+            std::uint64_t scale = 100'000'000;
+            for (std::size_t i = 9; i < t.size(); ++i, scale /= 10) {
+                if (t[i] < '0' || t[i] > '9') return std::nullopt;
+                frac_ns += std::uint64_t(t[i] - '0') * scale;
             }
-        },
-        m);
+        }
+    }
+    const std::uint64_t ns = ((*h * 60 + *m) * 60 + sec) * 1'000'000'000 + frac_ns;
+    if (ns > 24ull * 3600 * 1'000'000'000) return std::nullopt;
+    return ns;
 }
 
-std::size_t phase_index(MarketPhase p) {
-    return static_cast<std::size_t>(p);
+std::string format_time_of_day(std::uint64_t ns) {
+    const std::uint64_t s = ns / 1'000'000'000;
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 ".%09" PRIu64, s / 3600,
+                  (s / 60) % 60, s % 60, ns % 1'000'000'000);
+    return buf;
 }
 
-}  // namespace
-
-Replayer::Replayer(std::string ticker) : ticker_(std::move(ticker)) {}
-
-bool Replayer::on_message(const Message& msg) {
-    const Header* h = header_of(msg);
-    if (h == nullptr) return false;
-    last_ts_ = h->timestamp_ns;
-
-    // Market-wide messages (stock locate 0) and the directory are read for every stock.
-    if (const auto* s = std::get_if<SystemEvent>(&msg)) {
-        if (s->event_code == 'Q') phase_ = MarketPhase::RegularHours;
-        if (s->event_code == 'M') phase_ = MarketPhase::PostMarket;
-        return false;
-    }
-    if (const auto* r = std::get_if<StockDirectory>(&msg)) {
-        directory_.add(*r);
-        if (!locate_ && trim_symbol(r->stock) == ticker_) locate_ = r->header.stock_locate;
-        return false;
-    }
-
-    if (!locate_ || h->stock_locate != *locate_) return false;
-    ++stats_.messages[static_cast<unsigned char>(h->type)];
-
-    if (const auto* a = std::get_if<AddOrder>(&msg)) {
-        on_add(*a);
-    } else if (const auto* e = std::get_if<OrderExecuted>(&msg)) {
-        on_execution(e->header, e->order_ref, e->executed_shares, e->match_number,
-                     /*with_price=*/false, /*printable=*/true, /*price4=*/0);
-    } else if (const auto* c = std::get_if<OrderExecutedWithPrice>(&msg)) {
-        on_execution(c->header, c->order_ref, c->executed_shares, c->match_number,
-                     /*with_price=*/true, c->printable, c->execution_price);
-    } else if (const auto* x = std::get_if<OrderCancel>(&msg)) {
-        on_cancel(*x);
-    } else if (const auto* d = std::get_if<OrderDelete>(&msg)) {
-        on_delete(*d);
-    } else if (const auto* u = std::get_if<OrderReplace>(&msg)) {
-        on_replace(*u);
-    } else {
-        return true;  // trades, halts, etc. for this stock: counted, the book is unchanged
-    }
-    check_top_of_book(h->timestamp_ns);
-    return true;
-}
-
-void Replayer::on_add(const AddOrder& a) {
-    if (trim_symbol(a.stock) != ticker_) ++stats_.symbol_mismatch;
-    if (a.price == 0 || a.shares == 0) {
-        ++stats_.invalid_add;
-        return;
-    }
-    if (!book_.add_resting(a.order_ref, a.side, to_ticks(a.price), a.shares)) {
-        ++stats_.duplicate_add_ref;
-        return;
-    }
-    ++stats_.added_orders;
-    stats_.added_shares += a.shares;
-}
-
-bool Replayer::reduce(std::uint64_t ref, Quantity shares) {
-    switch (book_.reduce(ref, shares)) {
-        case OrderBook::ReduceResult::Reduced:
-            return true;
-        case OrderBook::ReduceResult::Removed:
-            ++stats_.orders_removed_by_execution_or_cancel;
-            return true;
-        case OrderBook::ReduceResult::UnknownId:
-            ++stats_.unknown_ref;
-            return false;
-        case OrderBook::ReduceResult::TooLarge:
-            ++stats_.over_reduction;
-            return false;
-        case OrderBook::ReduceResult::ZeroQuantity:
-            ++stats_.zero_share_reduction;
-            return false;
-    }
-    return false;
-}
-
-void Replayer::on_execution(const Header& h, std::uint64_t ref, Quantity shares,
-                            std::uint64_t match, bool with_price, bool printable,
-                            std::uint32_t price4) {
-    // The resting order's side and display price must be read before the reduce, which may
-    // remove the order.
-    const std::optional<Order> resting = book_.find(ref);
-    if (!reduce(ref, shares)) return;
-
-    Execution ex;
-    ex.timestamp_ns = h.timestamp_ns;
-    ex.order_ref = ref;
-    ex.match_number = match;
-    ex.side = resting->side;
-    ex.resting_price = resting->price;
-    ex.execution_price = with_price ? to_ticks(price4) : resting->price;
-    ex.shares = shares;
-    ex.with_price = with_price;
-    ex.printable = printable;
-
-    if (!with_price) {
-        stats_.executed_shares_e += shares;
-    } else {
-        (printable ? stats_.executed_shares_c_printable : stats_.executed_shares_c_non_printable) +=
-            shares;
-        if (ex.execution_price != ex.resting_price) ++stats_.c_price_differs;
-    }
-    if (execution_listener) execution_listener(ex);
-}
-
-void Replayer::on_cancel(const OrderCancel& x) {
-    if (reduce(x.order_ref, x.cancelled_shares)) stats_.cancelled_shares += x.cancelled_shares;
-}
-
-void Replayer::on_delete(const OrderDelete& d) {
-    if (book_.cancel(d.order_ref)) {
-        ++stats_.deleted_orders;
-    } else {
-        ++stats_.unknown_ref;
-    }
-}
-
-void Replayer::on_replace(const OrderReplace& u) {
-    // The replacement inherits the original's side and stock (this book holds one stock), and
-    // takes the new ref, price and shares. Checks happen first so a bad message leaves the
-    // original order untouched.
-    const std::optional<Order> original = book_.find(u.original_order_ref);
-    if (!original) {
-        ++stats_.unknown_ref;
-        return;
-    }
-    if (u.new_order_ref != u.original_order_ref && book_.contains(u.new_order_ref)) {
-        ++stats_.replace_ref_reused;
-        return;
-    }
-    if (u.price == 0 || u.shares == 0) {
-        ++stats_.invalid_add;
-        return;
-    }
-    book_.cancel(u.original_order_ref);
-    // add_resting appends to the back of the level: the replacement has new time priority.
-    book_.add_resting(u.new_order_ref, original->side, to_ticks(u.price), u.shares);
-    ++stats_.replaced_orders;
-}
-
-void Replayer::check_top_of_book(std::uint64_t ts) {
-    const auto bid = book_.best_bid();
-    const auto ask = book_.best_ask();
-    if (!bid || !ask) return;
-    const std::size_t p = phase_index(phase_);
-    if (*bid == *ask) {
-        ++stats_.locked[p];
-        if (!stats_.first_locked_ns) stats_.first_locked_ns = ts;
-    } else if (*bid > *ask) {
-        ++stats_.crossed[p];
-        if (!stats_.first_crossed_ns) stats_.first_crossed_ns = ts;
-    }
-}
-
-ReplayReport replay(ByteSource& source, Replayer& replayer, const ReplayOptions& options) {
+ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& options) {
     ReplayReport r;
     FrameReader reader(source);
     Message msg;
     Bytes payload;
 
-    auto audit = [&] {
-        ++r.invariant_checks;
-        std::string error;
-        if (!replayer.book().check_invariants(&error)) {
-            if (r.invariant_failures++ == 0) r.first_invariant_error = error;
+    sink.reset();  // one source = one trading day: locates from an earlier day mean nothing here
+
+    const auto& times = options.snapshot_times_ns;
+    std::size_t next_time = 0;
+    auto snapshot_until = [&](std::uint64_t ts) {  // every snapshot time before ts
+        while (next_time < times.size() && times[next_time] < ts) {
+            if (options.on_snapshot_time) options.on_snapshot_time(times[next_time]);
+            ++r.snapshots_taken;
+            ++next_time;
         }
     };
 
+    auto fail = [&](std::string reason) {
+        if (!options.stop_on_error) return false;
+        r.stopped_on_error = true;
+        r.stop_reason = std::move(reason);
+        return true;
+    };
+
+    auto audit = [&] {
+        ++r.invariant_checks;
+        std::string error;
+        if (!sink.check_invariants(&error)) {
+            if (r.invariant_failures++ == 0) r.first_invariant_error = error;
+            return fail("invariant check failed: " + error);
+        }
+        return false;
+    };
+
+    std::uint64_t problems = 0;
     while (true) {
         if (options.max_frames != 0 && r.frames >= options.max_frames) {
             r.stopped_at_limit = true;
@@ -208,20 +118,52 @@ ReplayReport replay(ByteSource& source, Replayer& replayer, const ReplayOptions&
             break;
         }
         ++r.frames;
-        if (decode(payload, msg).status != DecodeStatus::Ok) {
+        if (options.progress_every != 0 && options.on_progress &&
+            r.frames % options.progress_every == 0) {
+            options.on_progress(r);
+        }
+        const DecodeResult d = decode(payload, msg);
+        if (d.status != DecodeStatus::Ok) {
             ++r.decode_errors;
+            if (options.on_decode_error) {
+                options.on_decode_error(
+                    DecodeIssue{r.frames, payload.empty() ? '\0' : static_cast<char>(payload[0]),
+                                payload.size(), d.status, d.reason});
+            }
+            if (fail("frame " + std::to_string(r.frames) + " could not be decoded: " + d.reason)) {
+                break;
+            }
             continue;
         }
-        if (!replayer.on_message(msg)) continue;
+        if (next_time < times.size()) {
+            if (const Header* h = message_header(msg)) snapshot_until(h->timestamp_ns);
+        }
+        const bool applied = sink.on_message(msg);
+        if (sink.problem_count() != problems) {
+            problems = sink.problem_count();
+            if (fail("replay problem at frame " + std::to_string(r.frames))) break;
+        }
+        if (options.stop_if && options.stop_if()) {
+            r.stopped_early = true;
+            break;
+        }
+        if (!applied) continue;
 
         ++r.applied_messages;
-        if (options.check_every != 0 && r.applied_messages % options.check_every == 0) audit();
+        if (options.check_every != 0 && r.applied_messages % options.check_every == 0 && audit()) {
+            break;
+        }
         if (options.snapshot_every != 0 && options.on_snapshot &&
             r.applied_messages % options.snapshot_every == 0) {
-            options.on_snapshot(replayer);
+            options.on_snapshot();
         }
     }
-    audit();
+    if (!r.stopped_on_error) audit();
+    r.replay_problems = sink.problem_count();
+    // Times after the last message: the book is final, so they can be taken now, but only if
+    // nothing more could have arrived.
+    if (r.complete()) snapshot_until(UINT64_MAX);
+    r.snapshots_missed = times.size() - next_time;
     return r;
 }
 

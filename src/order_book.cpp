@@ -72,7 +72,11 @@ std::vector<Trade> OrderBook::add_market(OrderId id, Side side, Quantity quantit
 bool OrderBook::cancel(OrderId id) {
     auto found = index_.find(id);
     if (found == index_.end()) return false;
+    erase(found);
+    return true;
+}
 
+void OrderBook::erase(Index::iterator found) {
     const Locator loc = found->second;
     index_.erase(found);
 
@@ -86,7 +90,6 @@ bool OrderBook::cancel(OrderId id) {
     } else {
         erase_from(asks_);
     }
-    return true;
 }
 
 std::vector<Trade> OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity) {
@@ -117,35 +120,84 @@ std::vector<Trade> OrderBook::modify(OrderId id, Price new_price, Quantity new_q
     return add_limit(id, side, new_price, new_quantity);
 }
 
-bool OrderBook::add_resting(OrderId id, Side side, Price price, Quantity quantity) {
-    if (price <= 0 || quantity == 0 || index_.contains(id)) return false;
-    rest(Order{id, side, price, quantity});
-    return true;
+OrderBook::ReplayResult OrderBook::add_resting(OrderId id, Side side, Price price,
+                                               Quantity quantity) {
+    if (price <= 0) return ReplayResult::InvalidPrice;
+    if (quantity == 0) return ReplayResult::ZeroQuantity;
+
+    // One hash lookup: reserve the index slot, and fail on a duplicate before touching levels.
+    auto [slot, inserted] = index_.try_emplace(id);
+    if (!inserted) return ReplayResult::DuplicateId;
+
+    try {
+        Level& level = side == Side::Buy ? bids_[price] : asks_[price];
+        level.push_back(Order{id, side, price, quantity});  // back of the queue: FIFO
+        slot->second = Locator{side, price, std::prev(level.end())};
+    } catch (...) {
+        index_.erase(slot);  // allocation failed: do not leave a dangling index entry
+        throw;
+    }
+    return ReplayResult::Ok;
 }
 
-OrderBook::ReduceResult OrderBook::reduce(OrderId id, Quantity quantity) {
-    if (quantity == 0) return ReduceResult::ZeroQuantity;
+OrderBook::ReplayResult OrderBook::reduce(OrderId id, Quantity quantity) {
+    if (quantity == 0) return ReplayResult::ZeroQuantity;
     auto found = index_.find(id);
-    if (found == index_.end()) return ReduceResult::UnknownId;
+    if (found == index_.end()) return ReplayResult::UnknownId;
 
     Order& order = *found->second.it;
-    if (quantity > order.quantity) return ReduceResult::TooLarge;
+    if (quantity > order.quantity) return ReplayResult::QuantityTooLarge;
     if (quantity < order.quantity) {
         order.quantity -= quantity;  // edited in place: FIFO position (time priority) is kept
-        return ReduceResult::Reduced;
+        return ReplayResult::Ok;
     }
-    cancel(id);
-    return ReduceResult::Removed;
+    erase(found);  // also drops the level if this was its last order
+    return ReplayResult::Removed;
 }
 
-std::optional<Order> OrderBook::find(OrderId id) const {
+OrderBook::ReplayResult OrderBook::replace(OrderId old_id, OrderId new_id, Price new_price,
+                                           Quantity new_quantity) {
+    if (new_price <= 0) return ReplayResult::InvalidPrice;
+    if (new_quantity == 0) return ReplayResult::ZeroQuantity;
+    auto found = index_.find(old_id);
+    if (found == index_.end()) return ReplayResult::UnknownId;
+    if (new_id != old_id && index_.contains(new_id)) return ReplayResult::DuplicateId;
+
+    Locator& loc = found->second;
+    // Move the existing list node to the back of the new level with splice: no allocation, no
+    // copy, and the iterator stays valid. Then drop the old level if it is now empty.
+    auto move_node = [&](auto& book) {
+        auto from = book.find(loc.price);
+        auto to = book.try_emplace(new_price).first;  // allocates only for a brand-new level
+        to->second.splice(to->second.end(), from->second, loc.it);
+        if (from->second.empty()) book.erase(from);  // never `to`: it just received the node
+    };
+    if (loc.side == Side::Buy) {
+        move_node(bids_);
+    } else {
+        move_node(asks_);
+    }
+    loc.it->id = new_id;
+    loc.it->price = new_price;
+    loc.it->quantity = new_quantity;
+    loc.price = new_price;
+
+    if (new_id != old_id) {
+        // Re-key the index entry in place: extract() keeps the node, so no allocation either.
+        auto node = index_.extract(found);
+        node.key() = new_id;
+        index_.insert(std::move(node));
+    }
+    return ReplayResult::Ok;
+}
+
+const Order* OrderBook::find(OrderId id) const {
     auto found = index_.find(id);
-    if (found == index_.end()) return std::nullopt;
-    return *found->second.it;
+    return found == index_.end() ? nullptr : &*found->second.it;
 }
 
-std::vector<OrderBook::LevelSummary> OrderBook::depth(Side side, std::size_t levels) const {
-    std::vector<LevelSummary> out;
+void OrderBook::depth(Side side, std::size_t levels, std::vector<LevelSummary>& out) const {
+    out.clear();
     auto collect = [&](const auto& book) {
         for (auto it = book.begin(); it != book.end() && out.size() < levels; ++it) {
             LevelSummary s{it->first, 0, it->second.size()};
@@ -158,7 +210,29 @@ std::vector<OrderBook::LevelSummary> OrderBook::depth(Side side, std::size_t lev
     } else {
         collect(asks_);
     }
+}
+
+std::vector<OrderBook::LevelSummary> OrderBook::depth(Side side, std::size_t levels) const {
+    std::vector<LevelSummary> out;
+    depth(side, levels, out);
     return out;
+}
+
+OrderBook::SideSummary OrderBook::side_summary(Side side) const {
+    SideSummary sum;
+    auto collect = [&](const auto& book) {
+        sum.levels = book.size();
+        for (const auto& [price, level] : book) {
+            sum.orders += level.size();
+            for (const Order& o : level) sum.quantity += o.quantity;
+        }
+    };
+    if (side == Side::Buy) {
+        collect(bids_);
+    } else {
+        collect(asks_);
+    }
+    return sum;
 }
 
 bool OrderBook::check_invariants(std::string* error) const {

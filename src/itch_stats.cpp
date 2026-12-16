@@ -1,20 +1,11 @@
 #include "orderbook/itch_stats.hpp"
 
+#include <algorithm>
 #include <numeric>
 #include <type_traits>
 #include <variant>
 
 namespace ob::itch {
-
-bool StockDirectoryIndex::add(const StockDirectory& d) {
-    return by_symbol_.emplace(std::string(trim_symbol(d.stock)), d.header.stock_locate).second;
-}
-
-std::optional<std::uint16_t> StockDirectoryIndex::locate(std::string_view symbol) const {
-    const auto it = by_symbol_.find(std::string(symbol));
-    if (it == by_symbol_.end()) return std::nullopt;
-    return it->second;
-}
 
 std::uint64_t ScanReport::total(const TypeCounts& c) const {
     return std::accumulate(c.begin(), c.end(), std::uint64_t{0});
@@ -147,9 +138,17 @@ ScanReport scan(ByteSource& source, const ScanOptions& options) {
         r.last_timestamp_ns = h.timestamp_ns;
 
         if (const auto* d = std::get_if<StockDirectory>(&msg)) {
-            if (!r.directory.add(*d)) ++r.duplicate_directory_symbols;
+            using R = SymbolDirectory::RegisterResult;
+            switch (r.directory.add(*d)) {
+                case R::Added: break;
+                case R::AlreadyRegistered: ++r.duplicate_directory_symbols; break;
+                case R::SymbolConflict:
+                case R::LocateConflict: ++r.conflicting_directory_entries; break;
+                case R::InvalidSymbol:
+                case R::InvalidLocate: ++r.invalid_directory_symbols; break;
+            }
             if (!r.ticker.found && !options.ticker.empty() &&
-                trim_symbol(d->stock) == options.ticker) {
+                normalize_symbol(d->stock).symbol == options.ticker) {
                 r.ticker.found = true;
                 r.ticker.locate = d->header.stock_locate;
                 r.ticker.directory = *d;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <list>
 #include <map>
@@ -39,35 +40,52 @@ class OrderBook {
     //     (same validation rule as add_limit).
     //   - same price, same quantity: no-op, no trades.
     //   - same price, smaller quantity: edited in place; keeps its FIFO time priority
-    //     (ITCH/NASDAQ behaviour). No trades.
+    //     (exchange behaviour, e.g. Nasdaq). No trades.
     //   - price change or quantity increase: cancel + add_limit with the same id and side.
     //     The order loses time priority (joins the back of its new level) and may match
     //     immediately as a taker if the new price crosses the spread.
     std::vector<Trade> modify(OrderId id, Price new_price, Quantity new_quantity);
 
-    // --- Historical replay (ITCH) -------------------------------------------------------------
-    // These calls apply events that already happened at the exchange. They never match, so they
-    // never produce trades.
+    // --- Historical replay -------------------------------------------------------------------
+    // For feeds that report events that already happened at an exchange. This class stays
+    // protocol-neutral: the mapping from a specific feed (Nasdaq ITCH) to these calls lives in
+    // ob::itch::ReplayEngine, never here. These calls never enter the matching engine (match()),
+    // never produce trades and never move an order ahead of another. Every rejection leaves the
+    // book unchanged and says why.
 
-    // Inserts an order at the back of its price level without matching (passive insertion).
-    // The book may end up locked or crossed; that is reported by the caller, not prevented here.
-    // Returns false, book unchanged, for a duplicate id, price <= 0 or zero quantity.
-    bool add_resting(OrderId id, Side side, Price price, Quantity quantity);
-
-    enum class ReduceResult : std::uint8_t {
-        Reduced,      // shares removed, order still resting with the same time priority
-        Removed,      // remaining quantity reached zero, order removed from the book
-        UnknownId,    // no resting order with this id; book unchanged
-        TooLarge,     // quantity is more than the order has left; book unchanged
-        ZeroQuantity  // quantity == 0; book unchanged
+    enum class ReplayResult : std::uint8_t {
+        Ok,               // applied; the order is resting
+        Removed,          // reduce only: remaining quantity reached zero, order removed
+        UnknownId,        // no resting order with this id
+        DuplicateId,      // the (new) id is already resting
+        InvalidPrice,     // price <= 0
+        ZeroQuantity,     // quantity == 0
+        QuantityTooLarge  // reduce only: more than the order has left
     };
 
-    // Removes `quantity` shares from a resting order (an execution or a partial cancel). The
-    // order keeps its place in the FIFO. An order that reaches zero is removed.
-    ReduceResult reduce(OrderId id, Quantity quantity);
+    // Passive insertion (an order was added): appends the order to the back of its price level
+    // without matching. The book may end up locked or crossed; the caller reports that. Rejects:
+    // InvalidPrice, ZeroQuantity, DuplicateId.
+    [[nodiscard]] ReplayResult add_resting(OrderId id, Side side, Price price, Quantity quantity);
 
-    // The resting order with this id (side, price, remaining quantity), if any.
-    std::optional<Order> find(OrderId id) const;
+    // Removes `quantity` shares from a resting order (an execution or a partial cancel).
+    // The order keeps its FIFO position. At zero the order, and its level if now empty, is
+    // removed (Removed). Rejects: ZeroQuantity, UnknownId, QuantityTooLarge.
+    [[nodiscard]] ReplayResult reduce(OrderId id, Quantity quantity);
+
+    // Cancel-replace: the order `old_id` is re-keyed to `new_id` and given a new price
+    // and quantity on the same side. It moves to the back of its (new) level and so loses time
+    // priority, even at an unchanged price. The list node and index entry are reused, so no
+    // allocation happens unless the new price opens a new level.
+    // Rejects: InvalidPrice, ZeroQuantity, UnknownId, DuplicateId (new_id already resting and
+    // different from old_id).
+    [[nodiscard]] ReplayResult replace(OrderId old_id, OrderId new_id, Price new_price, Quantity new_quantity);
+
+    // Full deletion is cancel(id) above: one operation, not two names for it.
+
+    // The resting order with this id, or nullptr. No copy. The pointer is valid until the next
+    // call that changes the book.
+    const Order* find(OrderId id) const;
 
     // One aggregated price level, for snapshots.
     struct LevelSummary {
@@ -76,8 +94,20 @@ class OrderBook {
         std::size_t orders;
     };
 
-    // Up to `levels` best price levels on one side, best first.
+    // Writes up to `levels` best price levels on one side, best first, into `out` (cleared
+    // first). Reusing the same vector across calls avoids allocating once it has capacity.
+    void depth(Side side, std::size_t levels, std::vector<LevelSummary>& out) const;
+    // Convenience form that returns a new vector.
     std::vector<LevelSummary> depth(Side side, std::size_t levels) const;
+
+    // Totals over a whole side, for snapshots. O(orders on that side): computed on demand so
+    // the update paths keep no extra counters.
+    struct SideSummary {
+        std::size_t levels = 0;
+        std::size_t orders = 0;
+        std::uint64_t quantity = 0;  // total resting shares
+    };
+    SideSummary side_summary(Side side) const;
 
     // Full O(n) consistency audit for tests and debug runs: every index entry points at a list
     // node with the same id, side and price; every resting order is indexed and has quantity > 0;
@@ -86,6 +116,7 @@ class OrderBook {
     // property of the feed, not of the data structure.
     bool check_invariants(std::string* error = nullptr) const;
 
+    // --- Queries (shared) ---------------------------------------------------------------------
     std::optional<Price> best_bid() const;
     std::optional<Price> best_ask() const;
 
@@ -112,9 +143,14 @@ class OrderBook {
 
     void rest(const Order& order);
 
+    using Index = std::unordered_map<OrderId, Locator>;
+    // Removes the order `found` points at, and its level if that empties. One map lookup, no
+    // second hash lookup.
+    void erase(Index::iterator found);
+
     Bids bids_;
     Asks asks_;
-    std::unordered_map<OrderId, Locator> index_;
+    Index index_;
 };
 
 }  // namespace ob
