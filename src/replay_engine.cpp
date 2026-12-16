@@ -44,6 +44,7 @@ void ReplayEngine::apply(const Message& msg, MarketPhase phase,
     if (h == nullptr) return;
     current_ = h;
     problems_ = problems;
+    last_update_ns_ = h->timestamp_ns;
     ++stats_.messages[static_cast<unsigned char>(h->type)];
 
     if (const auto* a = std::get_if<AddOrder>(&msg)) {

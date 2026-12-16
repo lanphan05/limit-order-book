@@ -32,7 +32,8 @@ target_link_libraries(itch PUBLIC ZLIB::ZLIB)
 # Stage 2 pipeline: Stock Filter + Replay Engine (the ITCH -> OrderBook adapter) + driver.
 # Layering: orderbook (core) depends on nothing; itch (reader, parser, symbol directory) does
 # not know the book; only itch_replay links the two.
-add_library(itch_replay src/replay_engine.cpp src/stock_filter.cpp src/itch_replay.cpp)
+add_library(itch_replay src/replay_engine.cpp src/stock_filter.cpp src/itch_replay.cpp
+            src/book_snapshot.cpp)
 target_link_libraries(itch_replay PUBLIC itch orderbook)
 
 add_executable(ob_itch_replay apps/itch_replay.cpp)
@@ -74,7 +75,8 @@ if(OB_BUILD_TESTS)
   gtest_discover_tests(itch_tests)
 
   add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp
-                                 tests/stock_filter_test.cpp)
+                                 tests/stock_filter_test.cpp
+                                 tests/book_snapshot_test.cpp)
   target_link_libraries(itch_replay_tests PRIVATE itch_replay GTest::gtest_main)
   gtest_discover_tests(itch_replay_tests)
 

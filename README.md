@@ -154,13 +154,38 @@ cmake --build build -j --target ob_itch_replay
 |---|---|
 | `--ticker SYM` / `--all-symbols` | one stock, or every stock in its own book |
 | `--depth N` | price levels per side to print and snapshot (default 5) |
-| `--snapshot-times LIST` | book at these times of day (`09:30,12:00,16:00`; `HH:MM[:SS[.fraction]]`): the book after every message stamped up to that time |
-| `--snapshot-every N` | book every N ticker messages |
-| `--output FILE` | snapshots as CSV: `snapshot,timestamp_ns,time,side,level,price,price_ticks,shares,orders` (without it, timed snapshots are printed in the summary) |
+| `--snapshot-times LIST` | book at these exchange-local times (`09:30,12:00,16:00` or `"9:30 AM,4:00 PM"`), printed in the summary |
+| `--snapshot-every N` | book every N ticker messages (CSV only) |
+| `--output FILE` | also write the snapshots as CSV, one row per snapshot |
+| `--date YYYY-MM-DD` | trading date for snapshots; by default taken from the file name (`12302019.NASDAQ_ITCH50.gz`) |
 | `--strict` | stop at the first malformed frame, replay problem or invariant failure (exit 2) |
 | `--verbose` | report every error, not just the first 10 of each kind, plus progress every 10M frames |
 | `--check-every N`, `--limit N`, `--stop-at-open` | invariant checks, stop after N frames, give up at 09:30 on an unknown ticker |
 | `--summary-csv FILE`, `--top N` | `--all-symbols` only: per-symbol CSV, busiest N symbols |
+
+**Snapshots.** A snapshot for time T is the book **after** every message stamped at or before T
+and before any message stamped later (a message at exactly 09:30:00.000000000 is in the 09:30
+snapshot). Times are the decoded ITCH timestamps (nanoseconds since midnight, US Eastern); the
+machine's clock is never used. ITCH messages carry no date, so the trading date comes from Nasdaq's
+`MMDDYYYY` file name or `--date`. Each snapshot has the trading date, the snapshot time, the
+stock's last update before it, symbol and locate, best bid and ask, spread, live orders (per
+side), levels and total shares per side, and the top `--depth` levels (price, shares, orders).
+CSV columns: `trading_date, snapshot_time, snapshot_time_ns, kind, symbol, stock_locate,
+last_update_time, last_update_ns, best_bid, best_ask, spread, orders, bid_orders, ask_orders,
+bid_levels, ask_levels, total_bid_shares, total_ask_shares`, then `bid_price_i, bid_shares_i,
+bid_orders_i` and the same for asks, i = 1..depth (empty where the book has fewer levels).
+Prices are dollars with 4 decimals.
+
+```
+  2019-12-30 12:00:00.000000000 ET  AAPL (locate 13)
+    last AAPL update  11:59:59.919223998
+    best bid 290.4500     best ask 290.4900     spread 0.0400
+    live orders 21,657 (bids 16,726, asks 4,931)
+    total shares: bid 1,487,047 on 3749 levels, ask 528,273 on 971 levels
+    bid shares  orders          bid | ask          orders  ask shares
+           200       2     290.4500 | 290.4900     1       100
+           100       1     290.4400 | 290.5000     3       700
+```
 
 The `.gz` is streamed through zlib in 1 MiB chunks: the AAPL replay of the 3.5 GB file peaks at
 11.5 MB of memory. Malformed frames (frame number, type, length, reason) and replay problems
@@ -240,6 +265,7 @@ include/orderbook/symbol_directory.hpp  Ticker <-> stock locate for one trading 
 include/orderbook/stock_filter.hpp     Stock Filter: SingleStockFilter, AllStocksFilter, FeedState
 include/orderbook/replay_engine.hpp    Replay Engine: ITCH message -> OrderBook call (adapter)
 include/orderbook/itch_replay.hpp      replay(): drives reader -> parser -> filter -> engine
+include/orderbook/book_snapshot.hpp    BookSnapshot: capture, CSV export, trading date
 src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
 apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)
@@ -250,6 +276,7 @@ tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
 tests/symbol_directory_test.cpp   SymbolDirectory tests (conflicts, clear, per-day reset)
 tests/stock_filter_test.cpp       End-to-end stock filtering (isolation, directory edge cases)
+tests/book_snapshot_test.cpp      Snapshot fields, CSV, trading date, snapshot timing
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)

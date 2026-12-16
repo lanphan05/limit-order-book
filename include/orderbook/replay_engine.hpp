@@ -161,6 +161,8 @@ class ReplayEngine {
     // Latest Stock Trading Action state: 'T' trading, 'H' halted, 'P' paused, 'Q' quotation
     // only; 0 before the first H message.
     char trading_state() const { return trading_state_; }
+    // Timestamp of the last message applied to this stock (0 before the first).
+    std::uint64_t last_update_ns() const { return last_update_ns_; }
     void count_pending_applied() { ++stats_.applied_from_pending; }
 
   private:
@@ -183,6 +185,7 @@ class ReplayEngine {
     OrderBook book_;
     ReplayStats stats_;
     char trading_state_ = 0;
+    std::uint64_t last_update_ns_ = 0;
     // Set for the duration of apply(): the message being applied and the problem listener.
     const Header* current_ = nullptr;
     const std::function<void(const BookProblem&)>* problems_ = nullptr;

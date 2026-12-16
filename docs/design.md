@@ -545,3 +545,30 @@ Write one entry per decision or optimization. Interviewers love this.
   in 70 s. AAPL had 835 orders resting at 09:30 (best 289.53 / 289.74), 21,657 at 12:00
   (290.45 / 290.49) and 27,106 at 16:00 (291.63 / 291.73). Peak memory 11.5 MB. A file cut
   to 3 MB exits 2 with "unexpected end of file" on stderr.
+
+### 2026-12-16: Step 7: order book snapshots (`book_snapshot.hpp`)
+- **Before or after?** A snapshot for T is the book **after** every message stamped <= T and
+  before any message stamped > T. The driver takes it when the first message stamped after T
+  arrives (from any stock, so a quiet stock still gets its snapshot on time), or at the end of
+  a complete feed. Chosen because "the book at 09:30" should include an event stamped exactly
+  09:30:00.000000000; the snapshot also records the stock's last update time, so the gap to T
+  is visible (AAPL: 09:29:59.999343538 for the 09:30 snapshot).
+- **Time source:** only decoded ITCH timestamps (ns since midnight, Eastern). `--snapshot-times`
+  accepts 24-hour and AM/PM forms; both become ITCH-scale nanoseconds.
+- **Trading date:** ITCH messages have none. Taken from the Nasdaq file name (`MMDDYYYY.` prefix,
+  validated as a calendar date) or `--date YYYY-MM-DD`; a warning if neither gives one.
+- **Fields:** trading date, snapshot time, kind (time / every), symbol, locate, last update,
+  best bid and ask, spread (ask - bid; negative if crossed), live orders total and per side,
+  levels and total shares per side (`OrderBook::side_summary`, O(orders on the side), computed
+  at snapshot time so the update paths keep no extra counters), and the top N levels (price,
+  shares, orders).
+- **CSV:** changed from one row per level (step 5) to one row per snapshot, with `depth` groups
+  of bid and ask columns, so a snapshot's summary and levels sit on one line. Prices are exact
+  dollar strings (`format_price`), never floating point.
+- **Real file**, AAPL 2019-12-30 (`--snapshot-times "09:30 AM,12:00 PM,04:00 PM"`):
+
+  | time | best bid | best ask | spread | live orders | bid shares | ask shares |
+  |---|---|---|---|---|---|---|
+  | 09:30 | 289.53 | 289.74 | 0.21 | 835 | 20,266 | 63,201 |
+  | 12:00 | 290.45 | 290.49 | 0.04 | 21,657 | 1,487,047 | 528,273 |
+  | 16:00 | 291.63 | 291.73 | 0.10 | 27,106 | 2,177,901 | 1,126,043 |

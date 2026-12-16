@@ -100,6 +100,15 @@ class OrderBook {
     // Convenience form that returns a new vector.
     std::vector<LevelSummary> depth(Side side, std::size_t levels) const;
 
+    // Totals over a whole side, for snapshots. O(orders on that side): computed on demand so
+    // the update paths keep no extra counters.
+    struct SideSummary {
+        std::size_t levels = 0;
+        std::size_t orders = 0;
+        std::uint64_t quantity = 0;  // total resting shares
+    };
+    SideSummary side_summary(Side side) const;
+
     // Full O(n) consistency audit for tests and debug runs: every index entry points at a list
     // node with the same id, side and price; every resting order is indexed and has quantity > 0;
     // no empty levels. Returns true if consistent; otherwise false and, if `error` is non-null,

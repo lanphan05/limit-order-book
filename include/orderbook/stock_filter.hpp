@@ -158,6 +158,8 @@ class SingleStockFilter final : public StockFilter {
     std::uint64_t pending_discarded() const { return pending_discarded_; }
     // Latest trading state of the ticker (see ReplayEngine::trading_state).
     char trading_state() const { return book_.trading_state(); }
+    // The ticker's engine (symbol, locate, last update time, book and stats).
+    const ReplayEngine& engine() const { return book_; }
 
   private:
     FeedState feed_;

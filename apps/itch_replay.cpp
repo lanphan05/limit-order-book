@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "orderbook/book_snapshot.hpp"
 #include "orderbook/itch_stream.hpp"
 
 namespace {
@@ -48,11 +49,14 @@ void usage(std::FILE* out, const char* argv0) {
                  "  --ticker SYMBOL         replay one stock (case-insensitive, e.g. AAPL)\n"
                  "  --all-symbols           replay every stock, one book each\n"
                  "  --depth N               price levels per side to print / snapshot (default 5)\n"
-                 "  --snapshot-times LIST   book snapshots at these times of day, e.g.\n"
-                 "                          09:30,12:00,16:00 (HH:MM[:SS[.fraction]], Eastern)\n"
+                 "  --snapshot-times LIST   book snapshots at these exchange-local (Eastern)\n"
+                 "                          times, e.g. 09:30,12:00,16:00 or \"9:30 AM,4:00 PM\";\n"
+                 "                          each is the book after every message stamped at or\n"
+                 "                          before that time (ITCH timestamps, not the clock)\n"
                  "  --snapshot-every N      book snapshot every N ticker messages\n"
-                 "  --output FILE           write snapshots to FILE as CSV (without it,\n"
-                 "                          --snapshot-times prints them in the summary)\n"
+                 "  --output FILE           also write the snapshots to FILE as CSV, one row each\n"
+                 "  --date YYYY-MM-DD       trading date for snapshots (default: from the file\n"
+                 "                          name, e.g. 12302019.NASDAQ_ITCH50.gz)\n"
                  "  --strict                stop at the first decode error, replay problem or\n"
                  "                          invariant failure (exit 2)\n"
                  "  --verbose               report every error (not just the first 10 of each\n"
@@ -73,11 +77,8 @@ std::string clock_time(std::uint64_t ns) {
     return format_time_of_day(ns);
 }
 
-// Book ticks (1 tick = $0.0001) as a dollar string, without going through floating point.
 std::string dollars(ob::Price ticks) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%" PRId64 ".%04" PRId64, ticks / 10'000, ticks % 10'000);
-    return buf;
+    return format_price(ticks);
 }
 
 std::string optional_time(const std::optional<std::uint64_t>& ns) {
@@ -103,41 +104,13 @@ struct Cli {
     std::size_t top = 20;
     std::vector<std::uint64_t> snapshot_times;  // ns since midnight, ascending, unique
     std::string output_path;                    // snapshot CSV
+    std::string trading_date;                   // YYYY-MM-DD from --date or the file name
     std::string summary_path;                   // --all-symbols CSV
     ReplayOptions opt;
 };
 
-// One book snapshot: the top `levels` of each side at a moment.
-struct Snapshot {
-    std::uint64_t timestamp_ns = 0;
-    bool timed = false;  // from --snapshot-times (else --snapshot-every)
-    std::size_t orders = 0;
-    std::vector<ob::OrderBook::LevelSummary> bids, asks;
-};
-
-Snapshot take_snapshot(const ob::OrderBook& book, std::uint64_t ts, bool timed,
-                       std::size_t levels) {
-    Snapshot snap;
-    snap.timestamp_ns = ts;
-    snap.timed = timed;
-    snap.orders = book.order_count();
-    book.depth(ob::Side::Buy, levels, snap.bids);
-    book.depth(ob::Side::Sell, levels, snap.asks);
-    return snap;
-}
-
-void write_snapshot_csv(std::FILE* out, const Snapshot& snap) {
-    const std::string time = clock_time(snap.timestamp_ns);
-    for (const ob::Side side : {ob::Side::Buy, ob::Side::Sell}) {
-        const auto& levels = side == ob::Side::Buy ? snap.bids : snap.asks;
-        for (std::size_t i = 0; i < levels.size(); ++i) {
-            std::fprintf(out, "%s,%" PRIu64 ",%s,%s,%zu,%s,%" PRId64 ",%" PRIu64 ",%zu\n",
-                         snap.timed ? "time" : "every", snap.timestamp_ns, time.c_str(),
-                         side == ob::Side::Buy ? "bid" : "ask", i + 1,
-                         dollars(levels[i].price).c_str(), levels[i].price, levels[i].quantity,
-                         levels[i].orders);
-        }
-    }
+void write_snapshot_csv(std::FILE* out, const BookSnapshot& snap, std::size_t levels) {
+    std::fputs(snapshot_csv_row(snap, levels).c_str(), out);
 }
 
 void print_levels(const std::vector<ob::OrderBook::LevelSummary>& bids,
@@ -153,6 +126,46 @@ void print_levels(const std::vector<ob::OrderBook::LevelSummary>& bids,
         std::printf("  %24s | %-24s\n", left.c_str(), right.c_str());
     }
     if (bids.empty() && asks.empty()) std::printf("  (empty book)\n");
+}
+
+std::string with_commas(std::uint64_t n) {
+    std::string digits = std::to_string(n), out;
+    for (std::size_t i = 0; i < digits.size(); ++i) {
+        if (i != 0 && (digits.size() - i) % 3 == 0) out += ',';
+        out += digits[i];
+    }
+    return out;
+}
+
+void print_snapshot(const BookSnapshot& s) {
+    auto price = [](const std::optional<ob::Price>& p) { return p ? dollars(*p) : std::string("-"); };
+    std::printf("\n  %s %s ET  %s (locate %u)\n",
+                s.trading_date.empty() ? "(date unknown)" : s.trading_date.c_str(),
+                clock_time(s.time_ns).c_str(), s.symbol.c_str(), s.stock_locate);
+    std::printf("    last %s update  %s\n", s.symbol.c_str(),
+                s.last_update_ns != 0 ? clock_time(s.last_update_ns).c_str() : "-");
+    std::printf("    best bid %-12s best ask %-12s spread %s\n", price(s.best_bid).c_str(),
+                price(s.best_ask).c_str(), price(s.spread()).c_str());
+    std::printf("    live orders %s (bids %s, asks %s)\n", with_commas(s.orders).c_str(),
+                with_commas(s.bid_total.orders).c_str(), with_commas(s.ask_total.orders).c_str());
+    std::printf("    total shares: bid %s on %zu levels, ask %s on %zu levels\n",
+                with_commas(s.bid_total.quantity).c_str(), s.bid_total.levels,
+                with_commas(s.ask_total.quantity).c_str(), s.ask_total.levels);
+    std::printf("    %10s %7s %12s | %-12s %-7s %-10s\n", "bid shares", "orders", "bid", "ask",
+                "orders", "ask shares");
+    for (std::size_t i = 0; i < std::max(s.bids.size(), s.asks.size()); ++i) {
+        char left[64] = "", right[64] = "";
+        if (i < s.bids.size()) {
+            std::snprintf(left, sizeof left, "%10" PRIu64 " %7zu %12s", s.bids[i].quantity,
+                          s.bids[i].orders, dollars(s.bids[i].price).c_str());
+        }
+        if (i < s.asks.size()) {
+            std::snprintf(right, sizeof right, "%-12s %-7zu %-10" PRIu64,
+                          dollars(s.asks[i].price).c_str(), s.asks[i].orders, s.asks[i].quantity);
+        }
+        std::printf("    %31s | %s\n", left, right);
+    }
+    if (s.bids.empty() && s.asks.empty()) std::printf("    (empty book)\n");
 }
 
 // Reports decode errors and replay problems on stderr as they happen: the first kShown of each
@@ -324,21 +337,30 @@ int run_single(const Cli& cli, ByteSource& source) {
             std::fprintf(stderr, "error: cannot write %s\n", cli.output_path.c_str());
             return 1;
         }
-        std::fprintf(csv.get(),
-                     "snapshot,timestamp_ns,time,side,level,price,price_ticks,shares,orders\n");
+        std::fputs(snapshot_csv_header(levels).c_str(), csv.get());
     }
-    std::vector<Snapshot> timed;  // --snapshot-times, kept for the summary
+    // A snapshot of the ticker's book now, labelled with time `t` (ITCH time, never the clock).
+    auto snapshot_at = [&](std::uint64_t t, bool timed) {
+        BookSnapshot snap = capture_snapshot(replayer.book(), levels);
+        snap.trading_date = cli.trading_date;
+        snap.symbol = ticker;
+        snap.stock_locate = replayer.locate().value_or(0);
+        snap.timed = timed;
+        snap.time_ns = t;
+        snap.last_update_ns = replayer.engine().last_update_ns();
+        return snap;
+    };
+    std::vector<BookSnapshot> timed;  // --snapshot-times, kept for the summary
     if (opt.snapshot_every != 0) {
         opt.on_snapshot = [&] {
-            write_snapshot_csv(
-                csv.get(),
-                take_snapshot(replayer.book(), replayer.last_timestamp_ns(), false, levels));
+            write_snapshot_csv(csv.get(), snapshot_at(replayer.engine().last_update_ns(), false),
+                               levels);
         };
     }
     opt.snapshot_times_ns = cli.snapshot_times;
     opt.on_snapshot_time = [&](std::uint64_t t) {
-        timed.push_back(take_snapshot(replayer.book(), t, true, levels));
-        if (csv) write_snapshot_csv(csv.get(), timed.back());
+        timed.push_back(snapshot_at(t, true));
+        if (csv) write_snapshot_csv(csv.get(), timed.back(), levels);
         if (cli.verbose) std::fprintf(stderr, "snapshot at %s\n", clock_time(t).c_str());
     };
 
@@ -411,15 +433,13 @@ int run_single(const Cli& cli, ByteSource& source) {
                 optional_time(s.first_crossed_ns).c_str());
 
     if (!timed.empty() || rep.snapshots_missed != 0) {
-        std::printf("\nSnapshots (top %zu levels; the book after every message up to that time)\n",
-                    levels);
-        for (const Snapshot& snap : timed) {
-            std::printf("  at %s: %zu orders resting\n", clock_time(snap.timestamp_ns).c_str(),
-                        snap.orders);
-            print_levels(snap.bids, snap.asks);
-        }
+        std::printf(
+            "\nSnapshots (exchange time from ITCH timestamps; each is the book after every message "
+            "stamped at or before its time; top %zu levels)\n",
+            levels);
+        for (const BookSnapshot& snap : timed) print_snapshot(snap);
         if (rep.snapshots_missed != 0) {
-            std::printf("  %" PRIu64 " snapshot time(s) not reached (the replay stopped first)\n",
+            std::printf("\n  %" PRIu64 " snapshot time(s) not reached (the replay stopped first)\n",
                         rep.snapshots_missed);
         }
     }
@@ -582,11 +602,13 @@ std::optional<std::vector<std::uint64_t>> parse_times(const std::string& list) {
     std::size_t pos = 0;
     while (true) {
         const std::size_t comma = list.find(',', pos);
-        const std::string item = list.substr(pos, comma == std::string::npos ? comma : comma - pos);
+        std::string item = list.substr(pos, comma == std::string::npos ? comma : comma - pos);
+        while (!item.empty() && item.front() == ' ') item.erase(item.begin());
+        while (!item.empty() && item.back() == ' ') item.pop_back();
         const auto t = parse_time_of_day(item);
         if (!t) {
             std::fprintf(stderr,
-                         "error: \"%s\" is not a time of day (H:MM or HH:MM[:SS[.fraction]])\n",
+                         "error: \"%s\" is not a time of day (HH:MM[:SS[.fraction]], or 4:00 PM)\n",
                          item.c_str());
             return std::nullopt;
         }
@@ -665,6 +687,14 @@ std::optional<int> parse_args(int argc, char** argv, Cli& cli) {
                 ok = times.has_value();
                 if (ok) cli.snapshot_times = std::move(*times);
             }
+        } else if (arg == "--date") {
+            ok = text(str);
+            if (ok) {
+                const auto date = parse_trading_date(str);
+                if (!date) std::fprintf(stderr, "error: --date needs YYYY-MM-DD, got \"%s\"\n", str.c_str());
+                ok = date.has_value();
+                if (ok) cli.trading_date = *date;
+            }
         } else if (arg == "--output" || arg == "--snapshot-csv") {
             ok = text(cli.output_path);
         } else if (arg == "--depth") {
@@ -701,6 +731,16 @@ std::optional<int> parse_args(int argc, char** argv, Cli& cli) {
     }
     if (!cli.output_path.empty() && cli.snapshot_times.empty() && cli.opt.snapshot_every == 0) {
         return fail("--output writes snapshots: add --snapshot-times or --snapshot-every");
+    }
+    if (cli.trading_date.empty()) {
+        // ITCH messages carry no date: take it from Nasdaq's MMDDYYYY file name.
+        cli.trading_date = trading_date_from_path(cli.path).value_or("");
+        const bool snapshots = !cli.snapshot_times.empty() || cli.opt.snapshot_every != 0;
+        if (cli.trading_date.empty() && snapshots) {
+            std::fprintf(stderr,
+                         "warning: no trading date in the file name (MMDDYYYY...); snapshots "
+                         "will have an empty date (pass --date YYYY-MM-DD)\n");
+        }
     }
     if (ticker_arg) {
         cli.ticker = normalize_ticker(*ticker_arg);

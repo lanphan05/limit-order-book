@@ -95,9 +95,10 @@ struct ReplayReport {
     }
 };
 
-// Parses a time of day: "HH:MM", "HH:MM:SS" or "HH:MM:SS.fraction" (up to 9 digits; the hour
-// may be one digit, "9:30") into
-// nanoseconds since midnight. nullopt for anything else, or a time past 24:00:00.
+// Parses an exchange-local time of day into nanoseconds since midnight (the ITCH timestamp
+// scale): 24-hour "HH:MM", "HH:MM:SS" or "HH:MM:SS.fraction" (up to 9 digits; the hour may be
+// one digit, "9:30"), or the same with an AM/PM suffix ("4:00 PM", "09:30AM"). nullopt for
+// anything else, or a time past 24:00:00.
 std::optional<std::uint64_t> parse_time_of_day(std::string_view text);
 
 // Formats nanoseconds since midnight as HH:MM:SS.nnnnnnnnn.
