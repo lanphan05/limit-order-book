@@ -29,6 +29,13 @@ add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp)
 target_include_directories(itch PUBLIC include)
 target_link_libraries(itch PUBLIC ZLIB::ZLIB)
 
+# Stage 2: rebuild one stock's book from ITCH (passive inserts, reduces, deletes, replaces).
+add_library(itch_replay src/itch_replay.cpp)
+target_link_libraries(itch_replay PUBLIC itch orderbook)
+
+add_executable(ob_itch_replay apps/itch_replay.cpp)
+target_link_libraries(ob_itch_replay PRIVATE itch_replay)
+
 add_executable(ob_itch_stats apps/itch_stats.cpp)
 target_link_libraries(ob_itch_stats PRIVATE itch)
 
@@ -59,6 +66,10 @@ if(OB_BUILD_TESTS)
   add_executable(itch_tests tests/itch_test.cpp)
   target_link_libraries(itch_tests PRIVATE itch GTest::gtest_main)
   gtest_discover_tests(itch_tests)
+
+  add_executable(itch_replay_tests tests/itch_replay_test.cpp)
+  target_link_libraries(itch_replay_tests PRIVATE itch_replay GTest::gtest_main)
+  gtest_discover_tests(itch_replay_tests)
 
   # Small, fast run so CI (including the sanitizer job) checks that the benchmark's replay
   # matches its generator. This is a correctness smoke test, not a performance measurement.

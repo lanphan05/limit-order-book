@@ -28,7 +28,8 @@ system-design question in those interviews.
 | `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
 | Synthetic benchmark (`ob_benchmark`): throughput + p50/p99 latency | ✅ |
 | ITCH 5.0 streaming decoder + message counter (`ob_itch_stats`), stage 1 | ✅ |
-| Rebuild a symbol's book from ITCH, ITCH-replay benchmarks, optimizations | ⬜ weeks 2–4 |
+| Rebuild one symbol's book from ITCH (`ob_itch_replay`), stage 2 | ✅ |
+| ITCH-replay benchmarks, optimizations | ⬜ weeks 2–4 |
 
 ## Build and run
 
@@ -127,6 +128,33 @@ non-printable `C` kept apart) and an order-reference check. Exit code 0 means th
 cleanly, 2 means it found problems. Results for the sample file are in
 [docs/design.md](docs/design.md).
 
+### Rebuilding a book (`ob_itch_replay`)
+
+Stage 2: applies one ticker's order messages to an `OrderBook`, in feed order, without ever
+matching (ITCH reports executions that already happened).
+
+| ITCH | Meaning | `OrderBook` call |
+| --- | --- | --- |
+| `R` | Stock Directory | symbol -> stock locate; selects the ticker |
+| `A` / `F` | Add Order (F: with MPID) | `add_resting` (passive insert, back of the level) |
+| `E` | Order Executed | `reduce` (keeps queue priority; removed at zero) |
+| `C` | Order Executed With Price | `reduce`; the execution price is reported apart from the resting price |
+| `X` | Order Cancel | `reduce` (partial cancel) |
+| `D` | Order Delete | `cancel` |
+| `U` | Order Replace | `cancel` the original, `add_resting` the new ref/price/shares on the original's side (new time priority) |
+
+```bash
+cmake --build build -j --target ob_itch_replay
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --check-every 10000 \
+    --snapshot-every 100000 --snapshot-csv aapl_snapshots.csv --depth 5
+```
+
+It reports per-type counts, shares executed and cancelled, reference problems (unknown ref,
+over-execution, duplicate add, ...), invariant-check failures, locked/crossed counts split into
+pre-market / regular hours / post-market (from System Event `Q` and `M`), and the final top of
+book. `--snapshot-csv` writes the top `--depth` levels every N ticker messages. Exit code 0 means
+a clean replay.
+
 ### Download and verify (macOS / Linux)
 
 Needs about 3.3 GiB free for the `.gz`, plus about 7.7 GiB more if you decompress it
@@ -162,11 +190,15 @@ apps/demo.cpp                     Small walkthrough executable
 include/orderbook/itch.hpp        ITCH 5.0 message structs, big-endian reader, decode()
 include/orderbook/itch_stream.hpp Gzip/memory byte sources + BinaryFILE frame reader
 include/orderbook/itch_stats.hpp  One-pass counter: per-type counts, directory, ticker checks
+include/orderbook/itch_replay.hpp Replayer: applies one ticker's ITCH messages to an OrderBook
 src/itch*.cpp                     Their implementations (library `itch`, links zlib)
 apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_benchmark)
 apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)
+apps/itch_replay.cpp              ITCH book rebuild for one ticker (ob_itch_replay)
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
+tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
+tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)
 ```
@@ -198,7 +230,8 @@ structures, and the point of the project is the measured difference.
 - [x] Download a NASDAQ TotalView-ITCH 5.0 sample (see [Market data](#market-data-nasdaq-totalview-itch-50-sample)).
 - [x] Streaming ITCH 5.0 decoder for Add (A/F), Execute (E/C), Cancel (X), Delete (D),
       Replace (U) and Stock Directory (R), plus `ob_itch_stats` (stage 1).
-- [ ] Rebuild one symbol's book; assert best bid < best ask throughout.
+- [x] Rebuild one symbol's book (`ob_itch_replay`, stage 2); locked/crossed book counted by
+      market phase (AAPL: never locked or crossed on 30 Dec 2019).
 - [ ] Random order generator to fuzz matching separately from the feed.
 - [ ] `bench/` with Google Benchmark; record baseline throughput and latency.
 

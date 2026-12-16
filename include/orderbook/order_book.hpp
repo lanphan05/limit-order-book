@@ -4,6 +4,7 @@
 #include <list>
 #include <map>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -43,6 +44,47 @@ class OrderBook {
     //     The order loses time priority (joins the back of its new level) and may match
     //     immediately as a taker if the new price crosses the spread.
     std::vector<Trade> modify(OrderId id, Price new_price, Quantity new_quantity);
+
+    // --- Historical replay (ITCH) -------------------------------------------------------------
+    // These calls apply events that already happened at the exchange. They never match, so they
+    // never produce trades.
+
+    // Inserts an order at the back of its price level without matching (passive insertion).
+    // The book may end up locked or crossed; that is reported by the caller, not prevented here.
+    // Returns false, book unchanged, for a duplicate id, price <= 0 or zero quantity.
+    bool add_resting(OrderId id, Side side, Price price, Quantity quantity);
+
+    enum class ReduceResult : std::uint8_t {
+        Reduced,      // shares removed, order still resting with the same time priority
+        Removed,      // remaining quantity reached zero, order removed from the book
+        UnknownId,    // no resting order with this id; book unchanged
+        TooLarge,     // quantity is more than the order has left; book unchanged
+        ZeroQuantity  // quantity == 0; book unchanged
+    };
+
+    // Removes `quantity` shares from a resting order (an execution or a partial cancel). The
+    // order keeps its place in the FIFO. An order that reaches zero is removed.
+    ReduceResult reduce(OrderId id, Quantity quantity);
+
+    // The resting order with this id (side, price, remaining quantity), if any.
+    std::optional<Order> find(OrderId id) const;
+
+    // One aggregated price level, for snapshots.
+    struct LevelSummary {
+        Price price;
+        std::uint64_t quantity;  // total resting shares (64-bit: a level can exceed 2^32)
+        std::size_t orders;
+    };
+
+    // Up to `levels` best price levels on one side, best first.
+    std::vector<LevelSummary> depth(Side side, std::size_t levels) const;
+
+    // Full O(n) consistency audit for tests and debug runs: every index entry points at a list
+    // node with the same id, side and price; every resting order is indexed and has quantity > 0;
+    // no empty levels. Returns true if consistent; otherwise false and, if `error` is non-null,
+    // a description of the first problem found. Does NOT check for a crossed book, which is a
+    // property of the feed, not of the data structure.
+    bool check_invariants(std::string* error = nullptr) const;
 
     std::optional<Price> best_bid() const;
     std::optional<Price> best_ask() const;
