@@ -75,10 +75,26 @@ if(OB_BUILD_TESTS)
   gtest_discover_tests(itch_tests)
 
   add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp
-                                 tests/book_snapshot_test.cpp)
+                                 tests/stock_filter_test.cpp
+                                 tests/book_snapshot_test.cpp tests/replay_scenarios_test.cpp)
   target_link_libraries(itch_replay_tests PRIVATE itch_replay GTest::gtest_main)
   gtest_discover_tests(itch_replay_tests)
 
+  # Real market-data test: replays a whole AAPL day from the Nasdaq sample file. Always built;
+  # every test SKIPS when the file is missing. Registered with ctest only with
+  # -DOB_DATA_TESTS=ON (it takes a minute or two), under the label "data".
+  add_executable(itch_data_tests tests/itch_data_test.cpp)
+  target_link_libraries(itch_data_tests PRIVATE itch_replay GTest::gtest_main)
+  target_compile_definitions(itch_data_tests PRIVATE
+    OB_DEFAULT_ITCH_DATA="${CMAKE_SOURCE_DIR}/data/12302019.NASDAQ_ITCH50.gz")
+  option(OB_DATA_TESTS "Register the real ITCH data test with ctest" OFF)
+  set(OB_ITCH_DATA "${CMAKE_SOURCE_DIR}/data/12302019.NASDAQ_ITCH50.gz"
+      CACHE FILEPATH "ITCH 5.0 file for the data test")
+  if(OB_DATA_TESTS)
+    add_test(NAME itch_data_aapl COMMAND itch_data_tests)
+    set_tests_properties(itch_data_aapl PROPERTIES
+      LABELS data TIMEOUT 1800 ENVIRONMENT "ITCH_DATA_FILE=${OB_ITCH_DATA}")
+  endif()
 
   # Small, fast run so CI (including the sanitizer job) checks that the benchmark's replay
   # matches its generator. This is a correctness smoke test, not a performance measurement.
