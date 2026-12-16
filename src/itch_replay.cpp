@@ -36,7 +36,8 @@ std::optional<std::string> normalize_ticker(std::string_view input) {
     if (input.empty() || input.size() > std::tuple_size_v<Symbol>) return std::nullopt;
     std::string out(input);
     for (char& c : out) {
-        if (c < 0x20 || c > 0x7e) return std::nullopt;
+        // Same character rule as normalize_symbol: printable ASCII, no inner space.
+        if (c < 0x21 || c > 0x7e) return std::nullopt;
         if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     }
     return out;
@@ -55,7 +56,10 @@ const StockDirectory* FeedState::observe(const Message& msg) {
         return nullptr;
     }
     if (const auto* r = std::get_if<StockDirectory>(&msg)) {
-        directory_.add(*r);
+        if (directory_.add(*r) == StockDirectoryIndex::AddResult::InvalidSymbol) {
+            ++invalid_symbols_;
+            return nullptr;  // never route messages to a stock we cannot name
+        }
         return r;
     }
     return nullptr;
@@ -91,7 +95,7 @@ void SymbolBook::apply(const Message& msg, MarketPhase phase,
 }
 
 void SymbolBook::on_add(const AddOrder& a) {
-    if (trim_symbol(a.stock) != symbol_) ++stats_.symbol_mismatch;
+    if (normalize_symbol(a.stock).symbol != symbol_) ++stats_.symbol_mismatch;
     switch (book_.add_resting(a.order_ref, a.side, to_ticks(a.price), a.shares)) {
         case Result::Ok:
             ++stats_.added_orders;
@@ -213,12 +217,14 @@ Replayer::Replayer(std::string ticker) : book_(std::move(ticker), 0) {}
 bool Replayer::on_message(const Message& msg) {
     if (const StockDirectory* r = feed_.observe(msg)) {
         // First entry wins, as in StockDirectoryIndex.
-        if (!locate_ && trim_symbol(r->stock) == book_.symbol()) {
+        if (!locate_ && normalize_symbol(r->stock).symbol == book_.symbol()) {
             locate_ = r->header.stock_locate;
             book_.set_locate(*locate_);
         }
         return false;
     }
+    // An R that failed validation is consumed here too: it is not a message for a stock.
+    if (std::holds_alternative<StockDirectory>(msg)) return false;
     const Header* h = header_of(msg);
     if (h == nullptr || h->stock_locate == 0) return false;  // locate 0: market-wide
     if (!locate_ || h->stock_locate != *locate_) {
@@ -245,12 +251,13 @@ bool MultiReplayer::on_message(const Message& msg) {
         if (books_[locate]) {
             ++duplicate_locate_;  // keep the first book; never mix two stocks in one
         } else {
-            books_[locate] =
-                std::make_unique<SymbolBook>(std::string(trim_symbol(r->stock)), locate);
+            books_[locate] = std::make_unique<SymbolBook>(
+                std::string(normalize_symbol(r->stock).symbol), locate);
             ++symbol_count_;
         }
         return false;
     }
+    if (std::holds_alternative<StockDirectory>(msg)) return false;  // rejected R, see FeedState
     const Header* h = header_of(msg);
     if (h == nullptr || h->stock_locate == 0) return false;
     SymbolBook* book = books_[h->stock_locate].get();

@@ -274,7 +274,8 @@ TEST(Replay, StreamReplayRunsChecksAndSnapshots) {
 TEST(Ticker, NormalizeTrimsUppercasesAndValidates) {
     EXPECT_EQ(normalize_ticker("aapl"), "AAPL");
     EXPECT_EQ(normalize_ticker("  MSFT "), "MSFT");
-    EXPECT_EQ(normalize_ticker("BRK A"), "BRK A");            // inner space kept
+    EXPECT_FALSE(normalize_ticker("BRK A").has_value());      // ITCH symbols have no inner space
+    EXPECT_EQ(normalize_ticker("agm.a"), "AGM.A");            // punctuation used by real symbols
     EXPECT_EQ(normalize_ticker("ABCDEFGH"), "ABCDEFGH");      // full 8-character field
     EXPECT_FALSE(normalize_ticker("ABCDEFGHI").has_value());  // longer than the ITCH field
     EXPECT_FALSE(normalize_ticker("").has_value());
@@ -430,4 +431,97 @@ TEST(Ticker, StockDirectoryLocateIsTwoBytesBigEndianAndSymbolIsSpacePadded) {
     Replayer r("MSFT");
     r.on_message(decoded);
     EXPECT_EQ(r.locate(), 5291u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 4.2: normalising fixed-width Stock fields
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+Symbol field(std::string_view bytes) {  // exactly 8 bytes, as they arrive on the wire
+    Symbol s{};
+    for (std::size_t i = 0; i < s.size(); ++i) s[i] = bytes[i];
+    return s;
+}
+}  // namespace
+
+TEST(Symbol, RemovesTrailingPadding) {
+    const Symbol aapl = field("AAPL    ");
+    const NormalizedSymbol n = normalize_symbol(aapl);
+    EXPECT_TRUE(n.ok());
+    EXPECT_EQ(n.symbol, "AAPL");
+    // The result views its input, so the 8-byte field must outlive it (not a temporary).
+    const Symbol one = field("A       ");
+    const Symbol full = field("ABCDEFGH");
+    EXPECT_EQ(normalize_symbol(one).symbol, "A");
+    EXPECT_EQ(normalize_symbol(full).symbol, "ABCDEFGH");  // no padding at all
+}
+
+TEST(Symbol, KeepsPunctuationRealSymbolsUse) {
+    for (const char* s : {"AGM.A   ", "ABR-A   ", "ACEL+   ", "AAN=    ", "PBI^    ", "AB*     "}) {
+        EXPECT_TRUE(normalize_symbol(field(s)).ok()) << s;
+    }
+}
+
+TEST(Symbol, PaddedAndUnpaddedDoNotCompareEqualWithoutNormalising) {
+    // The failure mode the normalisation prevents: a byte-for-byte compare or a hash-map lookup
+    // with the raw 8-byte field never matches the user's "AAPL".
+    const Symbol raw = field("AAPL    ");
+    EXPECT_NE(std::string_view(raw.data(), raw.size()), "AAPL");
+    EXPECT_EQ(normalize_symbol(raw).symbol, "AAPL");
+}
+
+TEST(Symbol, InvalidFieldsAreReportedExplicitly) {
+    EXPECT_EQ(normalize_symbol(field("        ")).status, SymbolStatus::Empty);
+    EXPECT_EQ(normalize_symbol(field(" AAPL   ")).status, SymbolStatus::LeadingSpace);
+    EXPECT_EQ(normalize_symbol(field("AB  CD  ")).status, SymbolStatus::EmbeddedSpace);
+    EXPECT_EQ(normalize_symbol(field(std::string_view("AAPL\0\0\0\0", 8))).status,
+              SymbolStatus::InvalidCharacter);  // NUL padding instead of spaces
+    EXPECT_EQ(normalize_symbol(field("AA\tPL   ")).status, SymbolStatus::InvalidCharacter);
+    EXPECT_EQ(normalize_symbol(field("AAPL\x7f   ")).status, SymbolStatus::InvalidCharacter);
+    EXPECT_EQ(normalize_symbol(field("\xC3\x89TF    ")).status, SymbolStatus::InvalidCharacter);
+    for (const char* bad : {"        ", " AAPL   ", "AB  CD  "}) {
+        const NormalizedSymbol n = normalize_symbol(field(bad));
+        EXPECT_FALSE(n.ok());
+        EXPECT_TRUE(n.symbol.empty());  // never a half-usable symbol
+    }
+    EXPECT_STREQ(symbol_status_name(SymbolStatus::Empty), "empty (all spaces)");
+}
+
+TEST(Symbol, DirectoryLookupIgnoresPaddingAndRejectsInvalidEntries) {
+    StockDirectoryIndex index;
+    Message m;
+    auto entry = [&](std::uint16_t locate, std::string_view sym) {
+        const Msg msg = stock_directory(locate, sym);
+        EXPECT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), m).status, DecodeStatus::Ok);
+        return index.add(std::get<StockDirectory>(m));
+    };
+    using AR = StockDirectoryIndex::AddResult;
+    EXPECT_EQ(entry(13, "AAPL"), AR::Added);
+    EXPECT_EQ(entry(14, "AAPL"), AR::Duplicate);
+    EXPECT_EQ(entry(15, ""), AR::InvalidSymbol);       // all spaces
+    EXPECT_EQ(entry(16, " MSFT"), AR::InvalidSymbol);  // leading space
+    EXPECT_EQ(index.size(), 1u);
+    EXPECT_EQ(index.locate("AAPL"), 13u);
+    EXPECT_EQ(index.locate("AAPL    "), 13u);  // padded form finds the same entry
+    EXPECT_FALSE(index.locate("").has_value());
+}
+
+TEST(Symbol, ReplayersSkipDirectoryEntriesWithInvalidSymbols) {
+    Replayer one("AAPL");
+    feed(one, {stock_directory(1, ""), stock_directory(kAapl, "AAPL")});
+    EXPECT_EQ(one.invalid_directory_symbols(), 1u);
+    EXPECT_EQ(one.locate(), kAapl);
+
+    MultiReplayer all;
+    for (const Msg& msg : {stock_directory(1, ""), stock_directory(2, " BAD"),
+                           stock_directory(kAapl, "AAPL"), add_order(1, 9, 'B', 1, "", 100)}) {
+        Message d;
+        ASSERT_EQ(decode(Bytes(msg.bytes.data(), msg.bytes.size()), d).status, DecodeStatus::Ok);
+        all.on_message(d);
+    }
+    EXPECT_EQ(all.invalid_directory_symbols(), 2u);
+    EXPECT_EQ(all.symbol_count(), 1u);
+    EXPECT_EQ(all.find(1), nullptr);                    // no book for an unnamed stock...
+    EXPECT_EQ(all.unregistered_locate_messages(), 1u);  // ...so its add is counted and skipped
 }

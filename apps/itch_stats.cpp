@@ -124,6 +124,8 @@ int main(int argc, char** argv) {
                 r.frames_after_end_of_session);
     std::printf("  duplicate Stock Directory symbols        %" PRIu64 "\n",
                 r.duplicate_directory_symbols);
+    std::printf("  invalid Stock Directory symbols          %" PRIu64 "\n",
+                r.invalid_directory_symbols);
 
     std::printf("\nStream\n");
     std::printf("  stopped because        %s%s\n",
@@ -167,6 +169,7 @@ int main(int argc, char** argv) {
 
     const bool clean = r.total(r.truncated) == 0 && r.total(r.malformed) == 0 &&
                        r.total(r.unsupported) == 0 && !r.stream_truncated() &&
-                       r.final_status != FrameStatus::SourceError && r.timestamp_regressions == 0;
+                       r.final_status != FrameStatus::SourceError && r.timestamp_regressions == 0 &&
+                       r.invalid_directory_symbols == 0;
     return clean ? 0 : 2;
 }

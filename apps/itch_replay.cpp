@@ -168,6 +168,8 @@ int run_single(const std::string& path, ByteSource& source, const std::string& t
     const ReplayStats& s = replayer.stats();
     const ob::OrderBook& book = replayer.book();
     std::printf("  stock locate           %15u  (from the Stock Directory)\n", *replayer.locate());
+    std::printf("  invalid directory symbols %12" PRIu64 "\n",
+                replayer.invalid_directory_symbols());
     std::printf("  ticker messages        %15" PRIu64 "\n", rep.applied_messages);
     std::printf("  other stocks' messages %15" PRIu64 "  (skipped)\n",
                 replayer.other_stock_messages());
@@ -243,8 +245,9 @@ int run_all(const std::string& path, ByteSource& source, const ReplayOptions& op
     std::printf("  symbols (books)        %15zu\n", multi.symbol_count());
     std::printf("  stock messages applied %15" PRIu64 "\n", rep.applied_messages);
     std::printf("  messages for a locate with no directory entry %" PRIu64
-                ", duplicate locate entries %" PRIu64 "\n",
-                multi.unregistered_locate_messages(), multi.duplicate_locate_entries());
+                ", duplicate locate entries %" PRIu64 ", invalid symbols %" PRIu64 "\n",
+                multi.unregistered_locate_messages(), multi.duplicate_locate_entries(),
+                multi.invalid_directory_symbols());
 
     ReplayStats sum;
     std::uint64_t books_with_problems = 0, books_crossed_regular = 0, books_left_open = 0;

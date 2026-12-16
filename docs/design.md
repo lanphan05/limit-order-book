@@ -318,3 +318,31 @@ Write one entry per decision or optimization. Interviewers love this.
 - **Known limitations:** the all-symbols run holds every stock's live orders in memory at once
   (each order costs a list node plus a hash node); its full-day numbers are still to be
   recorded here.
+
+### 2026-12-16: Step 4.2: normalising fixed-width symbols (`normalize_symbol`)
+- **Why it is needed.** ITCH alpha fields are fixed width, left-justified and right-padded with
+  spaces, so AAPL arrives as the 8 bytes `"AAPL    "`. A user, a config file or another data
+  source says `"AAPL"`. Compared byte for byte the two differ in length and content, so `==`
+  is false; as `unordered_map` keys they hash to different buckets, so a lookup with one form
+  never finds an entry stored with the other. The failure is silent: the replay would just
+  report "ticker not found" or, worse, build an empty book. The fix is one canonical form,
+  padding removed, used everywhere a symbol is stored or compared.
+- **What it does.** `normalize_symbol(const Symbol&)` returns `{symbol, status}`. The symbol is
+  a `string_view` into the 8-byte field (no allocation) with the trailing spaces removed:
+  `"AAPL    "` -> `"AAPL"`, `"ABCDEFGH"` (no padding) unchanged. Because it views its input,
+  the field must outlive the result (ASan caught a test that broke this with a temporary).
+- **Explicit handling of bad fields.** Instead of guessing, it returns a status and an empty
+  symbol: `Empty` (all spaces), `LeadingSpace` (not left-justified), `EmbeddedSpace` (text
+  after the padding started, `"AB  CD  "`), `InvalidCharacter` (outside printable ASCII
+  `!`..`~`: NUL padding, tabs, DEL, UTF-8 bytes). Valid symbols keep the punctuation real
+  listings use; in this file 605 of 8,906 have one: `-` (485, preferred shares such as
+  `ABR-A`), `.` (46, `AGM.A`), `+` (43, `ACEL+`), `=` (27), `*` (8), `^` (3). None has an inner
+  space.
+- **Where bad fields go.** `StockDirectoryIndex::add` now returns `Added`, `Duplicate` or
+  `InvalidSymbol` and never registers an invalid one; `ob_itch_stats` reports the count (and
+  exits 2 if it is not 0), `ob_itch_directory` prints the first few, and both replayers count
+  them and never create or route to a book for a stock they cannot name.
+  `StockDirectoryIndex::locate` also ignores right padding in its argument, so `"AAPL    "`
+  finds AAPL. User input goes through `normalize_ticker` (trim, upper-case, same character
+  rule), so both sides reach the same form.
+- **Real file:** 0 invalid Stock fields in the 30 Dec 2019 directory (8,906 entries).

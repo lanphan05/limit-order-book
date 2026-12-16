@@ -86,8 +86,34 @@ class BigEndianReader {
 // ---------------------------------------------------------------------------------------------
 using Symbol = std::array<char, 8>;
 
-// Symbol without its right padding, e.g. "AAPL    " -> "AAPL". Views into `s`.
+// Symbol without its right padding, e.g. "AAPL    " -> "AAPL". Views into `s`. Trims only; it
+// does not validate (see normalize_symbol).
 std::string_view trim_symbol(const Symbol& s);
+
+// Why normalise: the Stock field is fixed width, so "AAPL" arrives as "AAPL    " (8 bytes).
+// Compared byte for byte, "AAPL    " != "AAPL", and as hash-map keys they hash differently, so a
+// lookup with one form never finds an entry stored with the other. Every symbol is therefore
+// stored and compared in one canonical form: padding removed.
+enum class SymbolStatus : std::uint8_t {
+    Ok,
+    Empty,             // all 8 bytes are spaces
+    LeadingSpace,      // not left-justified (the spec says alpha fields are left-justified)
+    EmbeddedSpace,     // a non-space byte after the padding started, e.g. "AB  CD  "
+    InvalidCharacter,  // a byte outside printable ASCII '!'..'~' (NUL, control, >= 0x7f)
+};
+
+struct NormalizedSymbol {
+    std::string_view symbol;  // trimmed symbol (views the input); empty unless status == Ok
+    SymbolStatus status = SymbolStatus::Empty;
+    bool ok() const { return status == SymbolStatus::Ok; }
+};
+
+// Validates a fixed-width Stock field and removes its right padding: "AAPL    " -> "AAPL".
+// Real symbols use upper-case letters plus a few punctuation marks ("AGM.A", "ABR-A", "ACEL+",
+// "AAN=") and never an inner space, so anything else is reported, not guessed at.
+NormalizedSymbol normalize_symbol(const Symbol& s);
+
+const char* symbol_status_name(SymbolStatus s);
 
 // Common prefix of every ITCH 5.0 message (offsets 0..10).
 struct Header {

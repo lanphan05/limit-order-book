@@ -96,10 +96,10 @@ struct ReplayStats {
     }
 };
 
-// Normalises a ticker given by a user (e.g. on the command line) to the form trim_symbol()
+// Normalises a ticker given by a user (e.g. on the command line) to the form normalize_symbol()
 // produces from an ITCH Stock field: surrounding spaces removed, letters upper-cased. Returns
-// nullopt if the result is empty, longer than the 8-character ITCH field, or contains a
-// character that is not printable ASCII.
+// nullopt if the result is empty, longer than the 8-character ITCH field, or contains a space or
+// a character that is not printable ASCII.
 std::optional<std::string> normalize_ticker(std::string_view input);
 
 // The order book of one stock and the counters of what was applied to it. It applies messages
@@ -152,11 +152,14 @@ class FeedState {
     MarketPhase phase() const { return phase_; }
     std::uint64_t last_timestamp_ns() const { return last_ts_; }
     bool market_opened() const { return phase_ != MarketPhase::PreMarket; }
+    // Stock Directory messages whose Stock field failed normalize_symbol (not registered).
+    std::uint64_t invalid_symbols() const { return invalid_symbols_; }
 
   private:
     StockDirectoryIndex directory_;
     MarketPhase phase_ = MarketPhase::PreMarket;
     std::uint64_t last_ts_ = 0;
+    std::uint64_t invalid_symbols_ = 0;
 };
 
 // What replay() drives.
@@ -191,6 +194,7 @@ class Replayer final : public ReplaySink {
     std::optional<std::uint16_t> locate() const { return locate_; }
     MarketPhase phase() const { return feed_.phase(); }
     std::uint64_t last_timestamp_ns() const { return feed_.last_timestamp_ns(); }
+    std::uint64_t invalid_directory_symbols() const { return feed_.invalid_symbols(); }
     // Messages for other stocks that were skipped.
     std::uint64_t other_stock_messages() const { return other_stock_messages_; }
 
@@ -232,6 +236,7 @@ class MultiReplayer final : public ReplaySink {
     // Stock messages whose locate had no Stock Directory entry yet (skipped).
     std::uint64_t unregistered_locate_messages() const { return unregistered_; }
     std::uint64_t duplicate_locate_entries() const { return duplicate_locate_; }
+    std::uint64_t invalid_directory_symbols() const { return feed_.invalid_symbols(); }
 
   private:
     FeedState feed_;

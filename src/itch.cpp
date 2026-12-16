@@ -53,6 +53,30 @@ std::string_view trim_symbol(const Symbol& s) {
     return {s.data(), n};
 }
 
+NormalizedSymbol normalize_symbol(const Symbol& s) {
+    std::size_t n = s.size();
+    while (n > 0 && s[n - 1] == ' ') --n;  // right padding
+    if (n == 0) return {{}, SymbolStatus::Empty};
+    if (s[0] == ' ') return {{}, SymbolStatus::LeadingSpace};
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c == ' ') return {{}, SymbolStatus::EmbeddedSpace};
+        if (c < 0x21 || c > 0x7e) return {{}, SymbolStatus::InvalidCharacter};
+    }
+    return {std::string_view(s.data(), n), SymbolStatus::Ok};
+}
+
+const char* symbol_status_name(SymbolStatus s) {
+    switch (s) {
+        case SymbolStatus::Ok: return "ok";
+        case SymbolStatus::Empty: return "empty (all spaces)";
+        case SymbolStatus::LeadingSpace: return "leading space";
+        case SymbolStatus::EmbeddedSpace: return "embedded space";
+        case SymbolStatus::InvalidCharacter: return "invalid character";
+    }
+    return "?";
+}
+
 std::optional<std::size_t> message_length(char type) {
     const std::size_t n = length_of(type);
     if (n == 0) return std::nullopt;

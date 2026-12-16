@@ -7,11 +7,16 @@
 
 namespace ob::itch {
 
-bool StockDirectoryIndex::add(const StockDirectory& d) {
-    return by_symbol_.emplace(std::string(trim_symbol(d.stock)), d.header.stock_locate).second;
+StockDirectoryIndex::AddResult StockDirectoryIndex::add(const StockDirectory& d) {
+    const NormalizedSymbol sym = normalize_symbol(d.stock);
+    if (!sym.ok()) return AddResult::InvalidSymbol;
+    return by_symbol_.emplace(std::string(sym.symbol), d.header.stock_locate).second
+               ? AddResult::Added
+               : AddResult::Duplicate;
 }
 
 std::optional<std::uint16_t> StockDirectoryIndex::locate(std::string_view symbol) const {
+    while (!symbol.empty() && symbol.back() == ' ') symbol.remove_suffix(1);
     const auto it = by_symbol_.find(std::string(symbol));
     if (it == by_symbol_.end()) return std::nullopt;
     return it->second;
@@ -161,9 +166,17 @@ ScanReport scan(ByteSource& source, const ScanOptions& options) {
         r.last_timestamp_ns = h.timestamp_ns;
 
         if (const auto* d = std::get_if<StockDirectory>(&msg)) {
-            if (!r.directory.add(*d)) ++r.duplicate_directory_symbols;
+            switch (r.directory.add(*d)) {
+                case StockDirectoryIndex::AddResult::Added: break;
+                case StockDirectoryIndex::AddResult::Duplicate:
+                    ++r.duplicate_directory_symbols;
+                    break;
+                case StockDirectoryIndex::AddResult::InvalidSymbol:
+                    ++r.invalid_directory_symbols;
+                    break;
+            }
             if (!r.ticker.found && !options.ticker.empty() &&
-                trim_symbol(d->stock) == options.ticker) {
+                normalize_symbol(d->stock).symbol == options.ticker) {
                 r.ticker.found = true;
                 r.ticker.locate = d->header.stock_locate;
                 r.ticker.directory = *d;

@@ -29,8 +29,12 @@ using TypeCounts = std::array<std::uint64_t, 256>;  // indexed by the type byte
 // Symbol -> stock locate, built from Stock Directory ('R') messages.
 class StockDirectoryIndex {
   public:
-    // Returns false if the symbol was already present (the first entry is kept).
-    bool add(const StockDirectory& d);
+    enum class AddResult : std::uint8_t { Added, Duplicate, InvalidSymbol };
+    // Registers the normalised symbol (padding removed). A symbol already present keeps its
+    // first entry (Duplicate); an invalid Stock field (see normalize_symbol) is not registered.
+    AddResult add(const StockDirectory& d);
+    // Locate of a symbol. Right padding in `symbol` is ignored, so "AAPL" and "AAPL    " both
+    // find AAPL.
     std::optional<std::uint16_t> locate(std::string_view symbol) const;
     std::size_t size() const { return by_symbol_.size(); }
     // Up to `max` known symbols that start with the first two characters of `symbol` (one if it
@@ -87,6 +91,7 @@ struct ScanReport {
 
     StockDirectoryIndex directory;
     std::uint64_t duplicate_directory_symbols = 0;
+    std::uint64_t invalid_directory_symbols = 0;  // empty / badly padded / non-printable Stock
 
     TickerStats ticker;
 

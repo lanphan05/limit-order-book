@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     FrameReader reader(source);
     StockDirectoryIndex index;
     std::vector<StockDirectory> entries;  // in feed order
-    std::uint64_t frames = 0, duplicates = 0, last_ts = 0;
+    std::uint64_t frames = 0, duplicates = 0, invalid = 0, last_ts = 0;
     bool open_seen = false;
     Message msg;
     Bytes payload;
@@ -98,10 +98,21 @@ int main(int argc, char** argv) {
         if (decode(payload, msg).status != DecodeStatus::Ok) continue;
         if (const auto* d = std::get_if<StockDirectory>(&msg)) {
             last_ts = d->header.timestamp_ns;
-            if (index.add(*d)) {
-                entries.push_back(*d);
-            } else {
-                ++duplicates;
+            switch (index.add(*d)) {
+                case StockDirectoryIndex::AddResult::Added:
+                    entries.push_back(*d);
+                    break;
+                case StockDirectoryIndex::AddResult::Duplicate:
+                    ++duplicates;
+                    break;
+                case StockDirectoryIndex::AddResult::InvalidSymbol:
+                    ++invalid;
+                    if (invalid <= 5) {
+                        std::fprintf(stderr, "warning: locate %u: Stock field \"%.8s\" is %s\n",
+                                     d->header.stock_locate, d->stock.data(),
+                                     symbol_status_name(normalize_symbol(d->stock).status));
+                    }
+                    break;
             }
         } else if (const auto* s = std::get_if<SystemEvent>(&msg)) {
             if (s->event_code == 'Q') {
@@ -113,10 +124,10 @@ int main(int argc, char** argv) {
 
     std::printf("Stock Directory of %s\n", path.c_str());
     std::printf("  %zu symbols from %" PRIu64 " frames (%s), last entry at %s, duplicates %" PRIu64
-                "\n",
+                ", invalid symbols %" PRIu64 "\n",
                 entries.size(), frames,
                 full_day ? "whole file" : (open_seen ? "up to the market open" : "whole file"),
-                clock_time(last_ts).c_str(), duplicates);
+                clock_time(last_ts).c_str(), duplicates, invalid);
     if (!entries.empty()) {
         const auto [lo, hi] = std::minmax_element(
             entries.begin(), entries.end(), [](const StockDirectory& a, const StockDirectory& b) {
@@ -130,8 +141,9 @@ int main(int argc, char** argv) {
         std::printf("\n  %-8s %6s  %-8s %-9s %s\n", "symbol", "locate", "category", "round lot",
                     "raw Stock field");
         for (const auto& w : wanted) {
-            const auto it = std::find_if(entries.begin(), entries.end(),
-                                         [&](const auto& d) { return trim_symbol(d.stock) == w; });
+            const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& d) {
+                return normalize_symbol(d.stock).symbol == w;
+            });
             if (it == entries.end()) {
                 std::printf("  %-8s not found\n", w.c_str());
                 rc = 3;
@@ -154,7 +166,7 @@ int main(int argc, char** argv) {
                      "round_lot_size,etp_flag,timestamp_ns\n");
         for (const auto& d : entries) {
             std::fprintf(out.get(), "%.*s,%u,%c,%c,%u,%c,%" PRIu64 "\n",
-                         static_cast<int>(trim_symbol(d.stock).size()), d.stock.data(),
+                         static_cast<int>(normalize_symbol(d.stock).symbol.size()), d.stock.data(),
                          d.header.stock_locate, d.market_category, d.financial_status,
                          d.round_lot_size, d.etp_flag, d.header.timestamp_ns);
         }
