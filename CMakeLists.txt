@@ -76,7 +76,7 @@ if(OB_BUILD_TESTS)
   FetchContent_MakeAvailable(googletest)
 
   enable_testing()
-  add_executable(ob_tests tests/order_book_test.cpp)
+  add_executable(ob_tests tests/order_book_test.cpp tests/order_pool_test.cpp)
   target_link_libraries(ob_tests PRIVATE orderbook GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(ob_tests)

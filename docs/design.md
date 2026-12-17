@@ -742,3 +742,51 @@ Write one entry per decision or optimization. Interviewers love this.
   path. Header-first filtering (and its `--validate-all` question) only pays off after a
   faster inflater, which needs Lan's decision. Step 3 (the books, 93% of all-symbols time)
   comes first.
+
+### 2026-12-17: Stage 3, step 3a/3b: order pool, intrusive FIFO levels, flat hash index
+- **Context:** step 0 measured all-symbols replay as 93% routing + book (about 400 ns per
+  applied message, against 27 ns to decode it). Every add allocated a `std::list` node and an
+  `unordered_map` node; every delete freed both; every lookup chased a bucket pointer.
+- **Options considered:** a third-party flat map (`boost::unordered_flat_map`,
+  `ankerl::unordered_dense`: no new dependencies until Lan decides); `std::pmr` pool resources
+  under the existing containers (keeps the node layout and pointer hops); an in-house pool +
+  index (chosen).
+- **Choice and why:**
+  - Orders live in a `std::vector<Node>` pool, reused through a free list. A node is the
+    `Order` plus prev/next pool indices and a pointer to its level (48 B).
+  - Each level is `{head, tail, count}`: an intrusive FIFO through the pool. Levels stay in the
+    same `std::map`s (best first); their nodes never move, so a pool node can point at its
+    level, and a copy of the book re-points them (`relink_levels`). Moves keep the map nodes.
+  - `detail::FlatIndex`: order id -> pool index, linear probing, power-of-two capacity, load
+    at most 1/2, Fibonacci hashing (ITCH refs are nearly sequential), backward-shift deletion so
+    no tombstones build up over a day. It only grows in `reserve_one()`, which runs before
+    anything changes, so an allocation failure leaves the book unchanged (as before).
+  - Public API and every documented guarantee unchanged: FIFO kept on reduce, priority lost on
+    replace even at the same price, no allocation on replace unless a new level opens,
+    explicit `ReplayResult`s, `find()` valid until the next change.
+  - `check_invariants` now also checks prev links, level counts and tails, each node's level
+    pointer, and that every pool node is either resting or on the free list.
+- **Verification:** 5 new tests in `tests/order_pool_test.cpp` (193 unit tests): FlatIndex
+  against `std::unordered_map` over 200,000 random inserts and erases on clustered keys; 60,000
+  random replay operations against a naive reference model, invariants after every one and the
+  full FIFO order of both sides compared every 2,000 (read by sweeping a copy with a market
+  order); copies independent; freed nodes reused. Release and ASan/UBSan pass;
+  `benchmark_smoke` passes; the real-data test passes 7/7 (recorded statistics unchanged). On
+  the 1.5 GB prefix the AAPL snapshot CSV, the all-symbols summary CSV and both text
+  summaries are byte-identical to Stage 2.
+- **Result (device VM, GCC 11.4 -O3, back-to-back):**
+
+  | Benchmark | before (step 2) | after | change |
+  | --- | --- | --- | --- |
+  | `ob_replay_bench --all-symbols --frames 20000000 --runs 5` | 8.875 s (8.64 to 12.78) | **5.794 s** (5.48 to 6.93) | -35%, 444 -> 290 ns/msg |
+  | same, 10 M frames, two alternating pairs | 3.143 / 3.224 s | 2.434 / 1.923 s | -23% to -40% |
+  | max RSS of that 20 M run, minus the 646 MB input buffer | 300 MB | 272 MB | -9% (1.68 M orders resting) |
+  | `ob_benchmark` (live matching), default 1 M ops | 10.86 M ops/s, p99 291 ns | **17.25 M ops/s**, p99 209 ns | +59% |
+  | `ob_benchmark --orders 1000000 --seed 1` | 10.84 M ops/s | 19.71 M ops/s | +82% |
+
+  The full-file single-ticker time does not move: it is bound by gunzip (step 1).
+- **What is left:** with `--timing`, all-symbols is still 91% routing + book, mean 415 ns per
+  applied message (p50 251 ns). With 8,906 books and 1.7 M orders, most of that is cache
+  misses: the book's map root, the `std::map` walk to the price level on every add (O(log L)
+  pointer hops), the pool node and the index slot. Step 3c (levels in a contiguous sorted
+  array) targets the map walk.

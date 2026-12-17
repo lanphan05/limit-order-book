@@ -22,7 +22,7 @@ system-design question in those interviews.
 | --- | --- |
 | CMake + GoogleTest + clang-format + GitHub Actions CI (with ASan/UBSan) | ✅ |
 | `Order`, `Trade`, integer-tick prices | ✅ |
-| Baseline book: `std::map` levels, FIFO `std::list` per level, id → iterator index | ✅ |
+| Book: `std::map` levels, pooled intrusive FIFO per level, flat hash index (Stage 3; was `std::list` + `unordered_map`) | ✅ |
 | `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
 | 173 passing tests (unit, synthetic ITCH scenarios) + an opt-in real-data AAPL test | ✅ |
 | `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
@@ -492,14 +492,14 @@ n = resting orders, L = price levels on one side, k = orders at one level, d = s
 | `add_resting` | O(log L) + O(1) avg | map level lookup + hash index insert |
 | `reduce` (partial) | O(1) avg | hash lookup; keeps queue position |
 | `reduce` to zero, `cancel` | O(1) avg + O(log L) | empty level erased |
-| `replace` | O(1) avg + O(log L) | node moved with `list::splice` and `unordered_map::extract`: no allocation |
+| `replace` | O(1) avg + O(log L) | same pool node relinked and re-keyed: no allocation |
 | Best bid / ask | O(1) | `map::begin` |
 | Snapshot | O(n) | side totals walk the side; top levels O(d + orders in them) |
 | Invariant check | O(n) | optional, every N messages |
 
 The whole day is O(messages) time. Memory is O(n + L + symbols) and does not depend on file
-size. The reader holds a fixed 1 MiB buffer, and a resting order costs about 115 B of heap
-(measured).
+size. The reader holds a fixed 1 MiB buffer. A resting order costs a 48 B pool node plus 32
+to 64 B of hash index (both grow by doubling); before Stage 3 it was about 115 B of heap.
 
 ### Known limitations
 
@@ -527,8 +527,8 @@ To be done after correctness, and measured before and after, as in week 3:
 - **Faster decompression.** A pre-decompressed file, or a faster inflate library such as
   libdeflate or zlib-ng.
 - **Flat price-indexed level arrays** instead of `std::map`, so level lookup is O(1).
-- **Intrusive order lists in a pool allocator** instead of `std::list` plus
-  `std::unordered_map` nodes, giving fewer allocations and better locality.
+- ~~**Intrusive order lists in a pool allocator** instead of `std::list` plus
+  `std::unordered_map` nodes.~~ Done in Stage 3, step 3a/3b (see `docs/design.md`).
 - **Cached per-level and per-side totals**, making snapshots O(d).
 - **Decode only what is needed.** In single-ticker mode, skip other stocks' messages by
   reading the locate from the header before a full decode.
@@ -586,13 +586,15 @@ docs/performance-plan.md          Stage 3 plan: sequence, methodology, acceptanc
 - **Prices are integer ticks**, never `double`, so equality and map keys are exact.
 - **Bids** live in `std::map<Price, Level, std::greater<>>` (best = highest first),
   **asks** in `std::map<Price, Level, std::less<>>` (best = lowest first).
-- **Each level** is a `std::list<Order>`: append at the back, fill from the front (time priority).
-- **Index** `unordered_map<OrderId, {side, price, list::iterator}>` makes cancel O(1)
-  after the O(log levels) map lookup. `std::list` iterators stay valid when other elements are erased, which is why it's a list and not a vector.
+- **Each level** is an intrusive FIFO through a pool of order nodes (prev/next indices):
+  append at the back, fill from the front (time priority). Freed nodes are reused, so a busy
+  book stops allocating once it has grown. (Weeks 1 and 2 used `std::list<Order>`.)
+- **Index**: a flat open-addressing hash table, order id -> pool node, makes cancel O(1).
+  (Weeks 1 and 2 used `unordered_map<OrderId, {side, price, list::iterator}>`.)
 - **Trades print at the resting order's price**; the aggressor gets any price improvement.
 
-This is intentionally the textbook version. Week 3 replaces it with cache-friendly
-structures, and the point of the project is the measured difference.
+Weeks 1 and 2 used the textbook version on purpose; Stage 3 replaced the list and index with
+the pool and flat table above, and `docs/design.md` records the measured difference.
 
 ## Next steps
 

@@ -1,6 +1,8 @@
 # Stage 3: performance plan
 
-Status: **step 0 done** (measurement tooling, see `docs/design.md`); steps 1 to 6 not started.
+Status: done so far (details and numbers in `docs/design.md`): step 0 (measurement tooling),
+step 1a (reader thread, opt-in), part of step 2 (decode in place), step 3a/3b (order pool,
+flat index). Next: 3c. Deferred pending Lan's answers: 1b, 1c, header-first filtering.
 Until Lan decides the open questions in section 7, the conservative defaults apply: no new
 libraries, no decompressed copy of the whole day, and full validation stays the default.
 
