@@ -1,35 +1,34 @@
 # Low-latency limit order book (C++20)
 
-Project 1 of my finance SWE internship prep. A single-symbol limit order book with
-price-time priority, fed by real NASDAQ ITCH 5.0 data, then profiled and optimized,
-with measured before/after latency numbers.
+A price-time priority limit order book in C++20 that rebuilds real Nasdaq order books from a
+full day of TotalView-ITCH 5.0 market data, then is profiled and optimized with measured
+before/after numbers.
 
-**Who it's for:** trading firms and bank e-trading teams. The order book is the
-core data structure of every exchange and market maker, and it's the go-to
-system-design question in those interviews.
+- **Matching engine:** limit and market orders, partial fills, multi-level sweeps, cancel and
+  modify, with integer-tick prices.
+- **Market data replay:** a streaming ITCH 5.0 decoder rebuilds one stock's book, or every
+  stock's, from the 8.25 GB (uncompressed) Nasdaq sample day (30 Dec 2019), with snapshots and error reporting.
+- **Performance:** a full AAPL day replays in 6.5 s from the raw file, or 26 s from the
+  `.gz` (the first working version took 51.6 s). The replay makes no heap allocation per
+  message once the books have grown ([details](#performance-stage-3)).
+- **Engineering:** 200 unit and integration tests, a real-data test, ASan/UBSan and
+  ThreadSanitizer builds, and a CI performance guard on every push.
 
-## Goals
+The project was built in three stages: the matching engine and ITCH decoder (stage 1), the
+market data replay (stage 2), and performance (stage 3). The design log in
+[docs/design.md](docs/design.md) records each decision with its measurements.
 
-1. **Correct:** price-time priority, partial fills, multi-level sweeps, cancels, modifies.
-2. **Real data:** rebuild a symbol's book from a NASDAQ TotalView-ITCH 5.0 file.
-3. **Fast, and proven fast:** benchmark harness, profile, optimize, and publish
-   p50 / p99 / p99.9 latency for every change.
-4. **Production habits:** unit tests, sanitizers, CI, clear design write-up.
+## Features
 
-## What works today
-
-| Piece | Status |
+| Area | What it does |
 | --- | --- |
-| CMake + GoogleTest + clang-format + GitHub Actions CI (with ASan/UBSan) | ✅ |
-| `Order`, `Trade`, integer-tick prices | ✅ |
-| Book: sorted level arrays, pooled intrusive FIFO per level, flat hash index (Stage 3; was `std::map` + `std::list` + `unordered_map`) | ✅ |
-| `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
-| 200 passing tests (unit, synthetic ITCH scenarios), allocation guards, an opt-in real-data AAPL test | ✅ |
-| `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
-| Synthetic benchmark (`ob_benchmark`): throughput + p50/p99 latency | ✅ |
-| ITCH 5.0 streaming decoder + message counter (`ob_itch_stats`), stage 1 | ✅ |
-| Rebuild one symbol's book from ITCH (`ob_itch_replay`), stage 2 | ✅ |
-| ITCH-replay benchmarks and optimizations, CI performance guard (Stage 3) | ✅ see [Performance](#performance-stage-3) |
+| Order book | Price-time priority. `add_limit`, `add_market`, `cancel`, `modify` (a quantity decrease keeps priority; a price change or quantity increase re-queues and may trade), `best_bid` / `best_ask`, `volume_at` |
+| Data structures | Sorted price-level arrays with the best price at the back, pooled intrusive FIFO queues per level, and a flat open-addressing order index. No per-message allocation once the book has grown |
+| ITCH 5.0 decoder | Streaming BinaryFILE reader for `.gz` and raw files, in fixed memory. Typed decoding of the add, execute, cancel, delete, replace, directory and system event messages |
+| Replay (`ob_itch_replay`) | Rebuilds one ticker's book or all of them, with depth snapshots at chosen times to CSV, per-symbol summaries, invariant checks, locked/crossed book counts by market phase, and a `--strict` mode |
+| Tools | `ob_itch_stats` (message counts), `ob_itch_directory` (symbol to stock locate), `ob_benchmark` (live matching benchmark), `ob_replay_bench` (in-memory replay benchmark), `ob_itch_synth` (synthetic ITCH generator) |
+| Performance | zlib-ng inflate (optional), a reader thread, raw-file input, header-first filtering, and latency percentiles by message type |
+| Testing and CI | GoogleTest unit tests, synthetic ITCH scenarios with hand-checked books, an opt-in full-day AAPL test, allocation guards, and GitHub Actions jobs for Debug, ASan/UBSan, TSan and a Release performance guard. clang-format config included |
 
 ## Build and run
 
@@ -205,7 +204,7 @@ cancels, intraday halts and an opening and closing cross. Replaying Nasdaq's own
 feed gives the book a realistic workload and a strong correctness check. Every execution, cancel
 and delete in the feed names an order that must already be resting with enough shares, so a
 mistake in the book shows up as a reference error almost immediately. It is also the workload
-the week 3 latency work will be measured on.
+the performance work is measured on.
 
 ### Financial terms
 
@@ -597,19 +596,9 @@ to 64 B of hash index (both grow by doubling); before Stage 3 it was about 115 B
   grows with live orders. For all symbols at the day's peak it is projected at about 0.33 GB
   (304 MB was measured at 1.76M live orders).
 
-### Future performance optimisations
+### Possible further work
 
-To be done after correctness, and measured before and after, as in week 3:
-
-- ~~**Faster decompression.**~~ Done in Stage 3: zlib-ng (`OB_INFLATE`) and a reader thread
-  (`--reader-thread`), and raw `.itch` input (decompress once).
-- ~~**Flat level arrays** instead of `std::map`.~~ Done in Stage 3, step 3c: a sorted array
-  per side, best price at the back (a price-indexed array does not fit ITCH's price range).
-- ~~**Intrusive order lists in a pool allocator** instead of `std::list` plus
-  `std::unordered_map` nodes.~~ Done in Stage 3, step 3a/3b (see `docs/design.md`).
 - **Cached per-level and per-side totals**, making snapshots O(d).
-- ~~**Decode only what is needed.**~~ Done in Stage 3, step 2: header-first filtering
-  (`--validate-all` turns it off).
 - **Parallel all-symbols replay.** Shard by locate across worker threads, each owning its books,
   with one reader thread. This only helps after decompression stops being the bottleneck; see
   `docs/design.md`, step 4.8.
@@ -643,7 +632,7 @@ apps/itch_directory.cpp           Symbol -> stock locate listing (ob_itch_direct
 apps/replay_bench.cpp             In-memory ITCH replay benchmark (ob_replay_bench)
 include/orderbook/replay_timing.hpp  TimedSource, LatencyHistogram, ReplayTiming (--timing)
 include/orderbook/threaded_source.hpp  ThreadedSource: gunzip on a second thread (--reader-thread)
-tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
+tests/order_book_test.cpp         Matching engine tests (limit, market, cancel, modify)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
 tests/symbol_directory_test.cpp   SymbolDirectory tests (conflicts, clear, per-day reset)
@@ -656,63 +645,22 @@ tests/itch_data_test.cpp          Real AAPL day from the Nasdaq file (skips with
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 tests/itch_synth.cpp              Synthetic ITCH day generator for benchmarks and CI (ob_itch_synth)
 .github/workflows/ci.yml          Build + test: plain, ASan/UBSan, ThreadSanitizer; perf-guard (Release)
-docs/design.md                    Design decisions log (fill in as you go)
-docs/performance-plan.md          Stage 3 plan: sequence, methodology, acceptance criteria
+docs/design.md                    Design decisions log, with measurements
+docs/performance-plan.md          Performance plan: sequence, methodology, acceptance criteria
 ```
 
-## Design (baseline)
+## Design
 
 - **Prices are integer ticks**, never `double`, so equality and map keys are exact.
 - **Each side** is a sorted `std::vector` of {price, level} with the best price at the back
   (bids ascending, asks descending); levels themselves sit in a pool. Most changes happen at the
   top of the book, so finding a level usually means looking at the last few entries.
-  (Weeks 1 and 2 used `std::map`.)
 - **Each level** is an intrusive FIFO through a pool of order nodes (prev/next indices):
   append at the back, fill from the front (time priority). Freed nodes are reused, so a busy
-  book stops allocating once it has grown. (Weeks 1 and 2 used `std::list<Order>`.)
+  book stops allocating once it has grown.
 - **Index**: a flat open-addressing hash table, order id -> pool node, makes cancel O(1).
-  (Weeks 1 and 2 used `unordered_map<OrderId, {side, price, list::iterator}>`.)
 - **Trades print at the resting order's price**; the aggressor gets any price improvement.
 
-Weeks 1 and 2 used the textbook version on purpose; Stage 3 replaced the list and index with
-the pool and flat table above, and `docs/design.md` records the measured difference.
-
-## Next steps
-
-### Week 1 (Dec 14): finish the core
-- [ ] Implement `OrderBook::modify` in `src/order_book.cpp`. Rules to follow:
-      quantity decrease at the same price keeps time priority (edit in place);
-      a price change or quantity increase loses priority (cancel + re-add, which may trade).
-- [ ] Remove the `DISABLED_` prefixes in `tests/order_book_test.cpp` and make all 16 tests pass.
-- [ ] Add your own edge-case tests: modify to zero quantity, market order on an empty book, many orders at one level.
-- [ ] `git init`, push to GitHub, confirm CI is green.
-
-### Week 2 (Dec 21): real market data
-- [x] Download a NASDAQ TotalView-ITCH 5.0 sample (see [Historical Market Data Replay](#historical-market-data-replay)).
-- [x] Streaming ITCH 5.0 decoder for Add (A/F), Execute (E/C), Cancel (X), Delete (D),
-      Replace (U) and Stock Directory (R), plus `ob_itch_stats` (stage 1).
-- [x] Rebuild one symbol's book (`ob_itch_replay`, stage 2); locked/crossed book counted by
-      market phase (AAPL: never locked or crossed on 30 Dec 2019).
-- [ ] Random order generator to fuzz matching separately from the feed.
-- [ ] `bench/` with Google Benchmark; record baseline throughput and latency.
-
-### Week 3 (Dec 28): make it fast
-- [ ] Profile (`perf record` / callgrind) and list the hot spots.
-- [x] Level arrays + intrusive linked lists instead of `std::map`/`std::list` (sorted arrays;
-      a price-indexed array does not fit ITCH's price range).
-- [x] Object pool: zero heap allocation per message once the books have grown.
-- [ ] Lock-free SPSC ring buffer between parser thread and matching thread.
-- [x] Record before/after numbers for every change in `docs/design.md`.
-
-### Week 4 (Jan 4): ship it
-- [x] p50 / p99 / p99.9 latency histogram, by message type (charts still to do).
-- [x] ThreadSanitizer run on the threaded pipeline (in CI).
-- [ ] Final README: architecture diagram, design decisions, benchmark table, limitations.
-- [ ] Add to CV; start applying to trading firms and e-trading teams.
-- [ ] Optional: TCP order gateway or a basic FIX parser.
-
-## Interview talking points to prepare
-- Why `std::map` first, and what it costs (pointer chasing, allocation per node).
-- Why cancel needs the id → iterator index.
-- What changed when you moved to arrays + object pools, with numbers.
-- How you validated correctness against the ITCH feed.
+The first version used the textbook structures (`std::map` of levels, `std::list` per level,
+`std::unordered_map` index). Stage 3 replaced them with the arrays, pool and flat table above;
+[docs/design.md](docs/design.md) records the measured difference.
