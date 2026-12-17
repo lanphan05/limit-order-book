@@ -24,12 +24,12 @@ system-design question in those interviews.
 | `Order`, `Trade`, integer-tick prices | ✅ |
 | Book: sorted level arrays, pooled intrusive FIFO per level, flat hash index (Stage 3; was `std::map` + `std::list` + `unordered_map`) | ✅ |
 | `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
-| 173 passing tests (unit, synthetic ITCH scenarios) + an opt-in real-data AAPL test | ✅ |
+| 200 passing tests (unit, synthetic ITCH scenarios), allocation guards, an opt-in real-data AAPL test | ✅ |
 | `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
 | Synthetic benchmark (`ob_benchmark`): throughput + p50/p99 latency | ✅ |
 | ITCH 5.0 streaming decoder + message counter (`ob_itch_stats`), stage 1 | ✅ |
 | Rebuild one symbol's book from ITCH (`ob_itch_replay`), stage 2 | ✅ |
-| ITCH-replay benchmarks, optimizations | ⬜ weeks 2–4 |
+| ITCH-replay benchmarks and optimizations, CI performance guard (Stage 3) | ✅ see [Performance](#performance-stage-3) |
 
 ## Build and run
 
@@ -64,10 +64,6 @@ What each covers, how to run the real-data test, and what it does and does not p
 
 ## Benchmark
 
-CI's `perf-guard` job runs the benchmarks below on every push with loose time limits and an
-exact "no allocation in steady state" check (see [docs/testing.md](docs/testing.md)). To make
-the same synthetic ITCH day locally: `./build/ob_itch_synth synth.itch --frames 4000000`.
-
 `ob_benchmark` replays a deterministic synthetic stream of limit adds, cancels and modifies.
 Always measure a **Release** build (the program prints a warning if it is not optimized).
 
@@ -83,6 +79,7 @@ cmake --build build -j --target ob_benchmark
 | `--orders N` | total operations (adds + cancels + modifies) | 1,000,000 |
 | `--seed S` | `std::mt19937_64` seed | 20261214 |
 | `--sample-every K` | time every K-th operation in the latency run | 1 (every op) |
+| `--max-ns-per-op X` | regression guard: exit 4 if the throughput run's mean is above X ns | off |
 
 **Workload.** Prices are integer ticks clamped to 99,000..101,000 (starting mid 100,000); new
 order quantities are 1..100. Intended mix: 45% adds (20% of them priced 0..4 ticks through the
@@ -98,54 +95,101 @@ before and after each sampled call. The workload is the same on any compiler (no
 `std::uniform_int_distribution`). Results and limitations are in
 [docs/design.md](docs/design.md). This is **not** an ITCH replay.
 
-### Replay measurement (Stage 3)
+## Performance (Stage 3)
 
-Two tools measure the ITCH replay path itself. The plan they serve is in
-[docs/performance-plan.md](docs/performance-plan.md).
+Stage 3 made the ITCH replay faster without changing what it computes. The snapshot CSV, the
+AAPL summary and the all-symbols summary CSV are byte-identical to Stage 2's (timing lines
+aside). The plan is in [docs/performance-plan.md](docs/performance-plan.md), and every step,
+with its commands and raw numbers, is in [docs/design.md](docs/design.md).
+
+### Before and after
+
+All numbers were measured on the development machine: an Ubuntu 22.04 arm64 VM with 4 vCPUs
+and 3.9 GB of RAM, GCC 11.4, Release builds. The VM is noisy, so only runs made back to back
+are compared. Where a cell gives a range, it is the spread of repeated runs.
+
+| Workload (30 Dec 2019 Nasdaq file) | Stage 2 | Stage 3 | Change |
+| --- | --- | --- | --- |
+| AAPL, full day from the `.gz` | 51.6 s (zlib) | 25.8 to 28.1 s (zlib-ng, `--reader-thread`) | about 2x faster |
+| AAPL, full day from the raw `.itch` file | not measured | 6.5 to 6.7 s (`--reader-thread`) | |
+| AAPL, first 48M messages, raw file | 10.83 s | 1.27 s | 8.5x faster |
+| All symbols, first 48M messages, raw file | 38.42 s, 299 MB | 12.26 s, 277 MB | 3.1x faster |
+| All symbols, 20M messages in memory (`ob_replay_bench`) | 8.79 s | 4.82 s | 1.8x faster |
+| AAPL, 20M messages in memory, `--validate-all` vs default | 0.726 s | 0.228 s | 3.2x faster |
+| `ob_benchmark` (live matching), throughput | 10.86 M ops/s | 17.25 M ops/s | 1.6x |
+| `ob_benchmark`, p99 latency | 291 ns | 209 ns | |
+
+The last two rows use the synthetic matching workload, not ITCH. The `--validate-all` row
+compares the default with the Stage 2 behaviour on today's code (Stage 2 decoded every
+message). Latency percentiles by ITCH message type are in `docs/design.md` (step 4).
+
+What made the difference:
+
+- **Input.** zlib-ng inflates about 27% faster than zlib. `--reader-thread` overlaps gunzip
+  with the replay. A raw `.itch` file skips gunzip entirely.
+- **Header-first filtering.** With one ticker, about 99% of the messages belong to other
+  stocks. They are now skipped after reading 11 header bytes, without a full decode.
+- **The book.** It now uses pooled order nodes in intrusive FIFO lists, a flat open-addressing
+  index, and sorted level arrays with the best price at the back. Before, it used `std::list`,
+  `std::unordered_map` and `std::map`.
+- **No per-message allocation.** Once the books reach their working size, the replay makes no
+  heap allocations. `ob_replay_bench` proves it on every run (see below).
+
+### Options
+
+| Option (`ob_itch_replay`, and `ob_replay_bench` where it applies) | What it does |
+| --- | --- |
+| raw `.itch` input (no flag) | Every tool accepts a plain, decompressed file. It is detected by content (gzip starts with `1f 8b`), not by name, and read with `read()` |
+| `--reader-thread` | runs gunzip (or the file reads) on a second thread that hands 1 MiB chunks to the replay. The results are identical. Opt-in |
+| `--validate-all` | decodes and checks every message, as Stage 2 did. By default, `--ticker` skips other stocks' messages after checking their length, so a bad field inside one is no longer reported as a decode error |
+| `--timing` | adds a phase breakdown (decompression, decode, header-only skips, routing + book), sampled per-message latency percentiles by type, the inflate library, and peak memory |
+| `--sample-every N` | with `--timing`, times every Nth message (default 64) |
 
 ```bash
-# Phase breakdown + sampled per-message latency percentiles for a real replay
-./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --timing [--sample-every 64]
+# Fastest: decompress once (8.25 GB), then replay the raw file
+gunzip -k data/12302019.NASDAQ_ITCH50.gz
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50 --ticker AAPL --date 2019-12-30 --reader-thread
 
-# In-memory benchmark: load N frames once, then 1 warm-up + R timed replays (no gunzip, no disk)
+# Straight from the .gz, with a phase breakdown
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --reader-thread --timing
+```
+
+**zlib-ng (optional).** CMake uses it automatically when it is installed (`-DOB_INFLATE=auto`,
+the default). `-DOB_INFLATE=zlib` or `-DOB_INFLATE=zlib-ng` forces a choice. Without it,
+everything still works with plain zlib. See [Build and run](#build-and-run).
+
+### `ob_replay_bench`: in-memory replay benchmark
+
+```bash
 ./build/ob_replay_bench data/12302019.NASDAQ_ITCH50.gz --all-symbols --frames 20000000 --runs 5
 ./build/ob_replay_bench data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --sample-every 64
 ./build/ob_replay_bench data/12302019.NASDAQ_ITCH50.gz --decode-only
 ```
 
-`--timing` times every read of the input exactly (that is where gunzip happens) and samples
-`decode()` and the filter + book call on every Nth frame. Decode and book totals are estimates
-from those samples; the rest is the difference. Without `--timing` the output is unchanged.
-`ob_replay_bench` checks that every run produced the same counts before it reports a time.
-It also counts heap allocations during each timed replay (a replaced `operator new`), and how
-many of them came while replaying the second half of the buffer. With one ticker that second
-number is 0: after the books reach their working size, a message never allocates.
+It loads N messages into memory once (no gunzip and no disk in the timed part), then does one
+warm-up and R timed replays. It checks that every run produced the same counts before it
+reports a median. It also counts heap allocations during each timed replay (through a replaced
+`operator new`), including how many happened while it replayed the second half. That number
+is 0 for AAPL and for the synthetic day. `--max-ns-per-frame X` and `--max-late-allocs N` make
+it exit 4 when a limit is broken.
 
-`--reader-thread` (either mode) runs gunzip on a second thread that hands 1 MiB chunks to the
-replay, so decompression overlaps decoding and the books. The bytes, and so every result, are
-the same; on the development VM the AAPL day went from 53 to 58 s down to 43 to 45 s. It is
-opt-in until it has been measured on more machines (see `docs/design.md`).
+### CI performance guard
 
-Full AAPL day on the development VM, wall time: zlib 51.6 s; zlib-ng 34.1 to 35.2 s; zlib with
-`--reader-thread` 42.6 to 45.8 s; **zlib-ng with `--reader-thread` 25.8 to 28.1 s**.
+CI has no market data, so `ob_itch_synth` writes a deterministic synthetic ITCH day instead:
+K stocks, an opening book per stock, then random adds, deletes, cancels, executions and
+replaces.
 
-**Fastest: decompress once, replay the raw file.** Every tool accepts a plain `.itch` file
-(detected by content, not by name) and reads it with plain `read()` calls:
+- **On every push**, the `perf-guard` job (Release) replays 4M messages in memory three ways
+  (one ticker, all symbols, decode only), and runs `ob_benchmark`.
+- **Time limits** are about 4x the development machine's numbers, so a slow shared runner
+  does not fail the job. They catch only gross regressions.
+- **The allocation limit is exact (0)**, because allocation counts don't depend on the
+  machine. ctest runs the same allocation check in every build, sanitizers included.
 
 ```bash
-gunzip -k data/12302019.NASDAQ_ITCH50.gz            # 8.25 GB, once
-./build/ob_itch_replay data/12302019.NASDAQ_ITCH50 --ticker AAPL --date 2019-12-30 --reader-thread
+./build/ob_itch_synth synth.itch --frames 4000000 --stocks 200 --seed 1
+./build/ob_replay_bench synth.itch --ticker SYN0 --runs 5 --max-ns-per-frame 80 --max-late-allocs 0
 ```
-
-The AAPL day from the raw file takes 6.5 to 7 s on the development VM (Stage 2: about 51 s).
-
-**Header-first filtering.** In `--ticker` mode, a message for another stock is skipped after
-reading its type, length, locate and timestamp, without decoding or checking its fields. Its
-length is still checked, and it still counts and still moves the snapshot clock, so every
-result is the same as before. The only difference: a bad field (say a side byte of `X`) in
-another stock's message is no longer reported as a decode error. `--validate-all` decodes and
-checks every frame, as Stage 2 did. With `--timing`, the report shows how many frames were
-skipped this way.
 
 ## Historical Market Data Replay
 
@@ -301,7 +345,7 @@ another day can differ, so no locate is hard-coded.
 
 | Component | Responsibility | Knows ITCH? |
 | --- | --- | --- |
-| Streaming Reader (`GzipFileSource`, `FrameReader`) | bytes from disk, split into frames, fixed memory | framing only |
+| Streaming Reader (`GzipFileSource`, `RawFileSource`, `FrameReader`) | bytes from disk, split into frames, fixed memory | framing only |
 | ITCH Parser (`decode`) | binary message -> typed struct | yes |
 | `SymbolDirectory` | ticker <-> stock locate for one trading day; conflicts reported | yes |
 | Stock Filter (`SingleStockFilter`, `AllStocksFilter`) | route by locate; market phase; pending buffer | yes |
@@ -496,7 +540,7 @@ errors or a feed that ended early, 3 ticker not found.
 ### Testing
 
 ```bash
-ctest --test-dir build --output-on-failure        # 173 unit + synthetic tests, no data needed
+ctest --test-dir build --output-on-failure        # 200 unit + synthetic tests and the allocation guards, no data needed
 ITCH_DATA_FILE=data/12302019.NASDAQ_ITCH50.gz ./build/itch_data_tests   # whole AAPL day
 ```
 
@@ -536,9 +580,9 @@ to 64 B of hash index (both grow by doubling); before Stage 3 it was about 115 B
 
 ### Known limitations
 
-- **Single-threaded.** Reading and decoding the whole file, with no book (a run for a ticker
-  that is not in the feed), takes about 63 s of the AAPL run's 71 s. One stock's replay is
-  bound by decompression and decoding, not by the book.
+- **Mostly single-threaded.** Only `--reader-thread` uses a second thread, for input. From
+  the `.gz`, a one-stock replay is bound by gunzip; from a raw file, by disk reads. The all-symbols replay runs on one thread (a parallel
+  mode is planned but not built).
 - **One trading day per run.** Locates are only valid within a day, so `replay()` resets the
   filter.
 - **No external validation.** Results are internally consistent and reproducible, but they
@@ -584,7 +628,7 @@ include/orderbook/order_book.hpp  OrderBook interface + design notes
 src/order_book.cpp                Matching engine
 apps/demo.cpp                     Small walkthrough executable
 include/orderbook/itch.hpp        ITCH 5.0 message structs, big-endian reader, decode()
-include/orderbook/itch_stream.hpp Gzip/memory byte sources + BinaryFILE frame reader
+include/orderbook/itch_stream.hpp Gzip/raw/memory byte sources + BinaryFILE frame reader
 include/orderbook/itch_stats.hpp  One-pass counter: per-type counts, directory, ticker checks
 include/orderbook/symbol_directory.hpp  Ticker <-> stock locate for one trading day
 include/orderbook/stock_filter.hpp     Stock Filter: SingleStockFilter, AllStocksFilter, FeedState
@@ -610,7 +654,8 @@ tests/replay_timing_test.cpp      Measurement tools; timing never changes a repl
 tests/threaded_source_test.cpp    Reader thread: same bytes, errors and replay as without it
 tests/itch_data_test.cpp          Real AAPL day from the Nasdaq file (skips without it)
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
-.github/workflows/ci.yml          Build + test: plain, ASan/UBSan, ThreadSanitizer
+tests/itch_synth.cpp              Synthetic ITCH day generator for benchmarks and CI (ob_itch_synth)
+.github/workflows/ci.yml          Build + test: plain, ASan/UBSan, ThreadSanitizer; perf-guard (Release)
 docs/design.md                    Design decisions log (fill in as you go)
 docs/performance-plan.md          Stage 3 plan: sequence, methodology, acceptance criteria
 ```
@@ -653,14 +698,15 @@ the pool and flat table above, and `docs/design.md` records the measured differe
 
 ### Week 3 (Dec 28): make it fast
 - [ ] Profile (`perf record` / callgrind) and list the hot spots.
-- [ ] Price-indexed array of levels + intrusive linked lists instead of `std::map`/`std::list`.
-- [ ] Pre-allocated object pool: zero heap allocation while matching.
+- [x] Level arrays + intrusive linked lists instead of `std::map`/`std::list` (sorted arrays;
+      a price-indexed array does not fit ITCH's price range).
+- [x] Object pool: zero heap allocation per message once the books have grown.
 - [ ] Lock-free SPSC ring buffer between parser thread and matching thread.
-- [ ] Record before/after numbers for every change in `docs/design.md`.
+- [x] Record before/after numbers for every change in `docs/design.md`.
 
 ### Week 4 (Jan 4): ship it
-- [ ] p50 / p99 / p99.9 latency histogram and charts.
-- [ ] ThreadSanitizer run on the threaded pipeline.
+- [x] p50 / p99 / p99.9 latency histogram, by message type (charts still to do).
+- [x] ThreadSanitizer run on the threaded pipeline (in CI).
 - [ ] Final README: architecture diagram, design decisions, benchmark table, limitations.
 - [ ] Add to CV; start applying to trading firms and e-trading teams.
 - [ ] Optional: TCP order gateway or a basic FIX parser.
