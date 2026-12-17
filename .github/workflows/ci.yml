@@ -6,11 +6,39 @@ jobs:
     strategy:
       matrix:
         sanitize: [OFF, ON]
+        tsan: [OFF]
+        include:
+          - sanitize: OFF
+            tsan: ON  # the --reader-thread input thread
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=${{ matrix.sanitize }}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=${{ matrix.sanitize }} -DOB_TSAN=${{ matrix.tsan }}
       - name: Build
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  # Stage 3, step 6: performance regression guard. Release build; a synthetic ITCH day (no
+  # market data needed) replayed in memory, plus the live-matching benchmark. The time limits
+  # are about 4x the development machine's numbers, so only a gross regression fails on a
+  # shared runner; the allocation limits are exact (0), because allocation counts do not
+  # depend on the machine. Numbers and the reasoning are in docs/design.md (step 6).
+  perf-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --target ob_benchmark ob_replay_bench ob_itch_synth
+      - name: Synthetic ITCH day
+        run: ./build/ob_itch_synth build/synth.itch --frames 4000000 --stocks 200 --seed 1
+      - name: Replay, one ticker
+        run: ./build/ob_replay_bench build/synth.itch --ticker SYN0 --runs 5 --max-ns-per-frame 80 --max-late-allocs 0
+      - name: Replay, all symbols
+        run: ./build/ob_replay_bench build/synth.itch --all-symbols --runs 5 --max-ns-per-frame 500 --max-late-allocs 0
+      - name: Decode only
+        run: ./build/ob_replay_bench build/synth.itch --decode-only --runs 5 --max-ns-per-frame 120 --max-late-allocs 0
+      - name: Live matching benchmark
+        run: ./build/ob_benchmark --orders 2000000 --max-ns-per-op 200

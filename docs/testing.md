@@ -25,13 +25,48 @@ ctest --test-dir build --output-on-failure          # unit + synthetic integrati
 | Duplicate and unknown references | `OrderBookReplay.AddRestingRejectsDuplicateAndInvalidOrdersExplicitly`, `OrderBookReplay.ReplaceRejectsExplicitlyAndLeavesTheBookUnchanged`, `Replay.BadReferencesAreCountedAndLeaveTheBookUnchanged`, `Scenario.BadMessagesLeaveAKnownBookUnchanged` |
 | Invalid reduction quantities | `OrderBookReplay.ReduceRejectsUnknownTooLargeAndZeroExplicitly`, `Scenario.BadMessagesLeaveAKnownBookUnchanged` |
 | Empty price-level removal | `OrderBookReplay.ReduceToZeroRemovesOrderAndEmptyLevel`, `OrderBook.CancelRemovesOrderAndEmptyLevel`, `Scenario.SameLevelExecutionsCancelsAndLevelRemoval` |
-| Stock symbol filtering | `tests/stock_filter_test.cpp` (16 tests, incl. the AAPL/NVDA isolation scenario and a 3,000-event interleaving property test), `Ticker.*`, `Symbol.*`, `Resolve.*`, `Filter.*`, `tests/symbol_directory_test.cpp` |
+| Stock symbol filtering | `tests/stock_filter_test.cpp` (19 tests, incl. the `HeaderFirst.*` skip tests, the AAPL/NVDA isolation scenario and a 3,000-event interleaving property test), `Ticker.*`, `Symbol.*`, `Resolve.*`, `Filter.*`, `tests/symbol_directory_test.cpp` |
 | Snapshot generation | `tests/book_snapshot_test.cpp` (fields, CSV, trading date, before/after boundary), `ReplayDriver.SnapshotTimes*` |
 | Market-state-aware validation | `Replay.LockedAndCrossedAreSplitByMarketPhase`, `Filter.ExecutionDuringAHaltIsFlagged`, `Filter.TradingStateFollowsTheSelectedStockOnly`, `Scenario.MarketPhaseAndTradingStateAreTakenFromTheFeed` |
 
 Also covered: the decoder (`tests/itch_test.cpp`), error reporting and `--strict`
 (`ReplayDriver.*`), statistics (`ReplayStatistics.*`), and the live matching engine
 (`tests/order_book_test.cpp`).
+
+Measurement tools (Stage 3, `tests/replay_timing_test.cpp`, 11 tests): `LatencyHistogram`
+buckets and percentiles (exact below 64 ns, within one 1/32-wide bucket above, never
+under-reporting), `TimedSource` passing bytes through unchanged, and `ReplayTimingHooks.*`:
+turning `--timing` on, even sampling every frame, leaves the replay report and the book
+identical, and the sample counts add up (decoded plus header-only skips equals the sampled
+frames; `--validate-all` decodes every frame).
+
+Header-first filtering (Stage 3, `HeaderFirst.*` in `tests/stock_filter_test.cpp`): a day with
+two interleaved stocks gives the same report, statistics and book with and without
+`--validate-all`; a bad side byte in the other stock's message is a decode error only with
+`--validate-all`; a wrong length is a decode error either way.
+
+Raw input (Stage 3, `RawFileSource.*` in `tests/itch_test.cpp`): a raw file scans to the same
+frames as the gzip of the same bytes, a cut-off raw file ends in a truncated frame, and a
+missing file is reported by `open_itch_file`.
+
+Reader thread (Stage 3, `tests/threaded_source_test.cpp`, 6 tests): `ThreadedSource` delivers
+exactly the inner source's bytes for every combination of inner read size, chunk size and
+ring size tried (down to 1-byte chunks); bytes read before an error arrive first, then the
+error with the inner message; destroying it mid-stream does not hang; and a replay through it
+equals a direct replay. CI runs the suite under ThreadSanitizer (`-DOB_TSAN=ON`).
+
+Allocation guard (Stage 3, ctest `replay_alloc_guard_ticker` and
+`replay_alloc_guard_all_symbols`): `ob_itch_synth` writes a small synthetic ITCH day (50
+stocks, 200,000 order messages, an opening book that takes every book to its working size),
+and `ob_replay_bench --max-late-allocs 0` fails if replaying its second half makes even one
+heap allocation, in one-ticker and all-symbols mode. Allocation counts do not depend on the
+machine, so this runs in every build, sanitizers included.
+
+Performance guard (Stage 3, CI job `perf-guard`, Release): replays a 4M-message synthetic day
+in memory (one ticker, all symbols, decode only) with `--max-ns-per-frame` and
+`--max-late-allocs 0`, and runs `ob_benchmark --max-ns-per-op`. The time limits are about 4x
+the development VM's numbers, so they catch gross regressions without failing on a noisy
+shared runner. Both tools exit 4 when a limit is broken.
 
 ## 2. Synthetic integration tests (`tests/replay_scenarios_test.cpp`)
 

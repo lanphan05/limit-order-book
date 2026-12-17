@@ -194,18 +194,22 @@ DecodeResult decode(Bytes payload, Message& out) {
     // The reader still checks each one; r.ok() is verified before returning.
     BigEndianReader r(payload);
     const Header h = read_header(r);
-    Message m;
+    // Each case constructs its alternative directly in `out` (no temporary, no copy). Every
+    // error path below resets `out` to std::monostate.
+    auto malformed = [&out](const char* why) {
+        out = std::monostate{};
+        return DecodeResult{DecodeStatus::Malformed, why};
+    };
 
     switch (type) {
         case 'S': {
-            SystemEvent e;
+            auto& e = out.emplace<SystemEvent>();
             e.header = h;
             e.event_code = r.alpha1(11);
-            m = e;
             break;
         }
         case 'R': {
-            StockDirectory d;
+            auto& d = out.emplace<StockDirectory>();
             d.header = h;
             d.stock = r.alpha<8>(11);
             d.market_category = r.alpha1(19);
@@ -221,11 +225,10 @@ DecodeResult decode(Bytes payload, Message& out) {
             d.etp_flag = r.alpha1(33);
             d.etp_leverage_factor = r.u32(34);
             d.inverse_indicator = r.alpha1(38);
-            m = d;
             break;
         }
         case 'H': {
-            StockTradingAction t;
+            auto& t = out.emplace<StockTradingAction>();
             t.header = h;
             t.stock = r.alpha<8>(11);
             t.trading_state = r.alpha1(19);
@@ -233,14 +236,13 @@ DecodeResult decode(Bytes payload, Message& out) {
             t.reason = r.alpha<4>(21);
             if (t.trading_state != 'H' && t.trading_state != 'P' && t.trading_state != 'Q' &&
                 t.trading_state != 'T') {
-                return {DecodeStatus::Malformed, "Trading State is not 'H', 'P', 'Q' or 'T'"};
+                return malformed("Trading State is not 'H', 'P', 'Q' or 'T'");
             }
-            m = t;
             break;
         }
         case 'A':
         case 'F': {
-            AddOrder a;
+            auto& a = out.emplace<AddOrder>();
             a.header = h;
             a.order_ref = r.u64(11);
             const char side = r.alpha1(19);
@@ -249,7 +251,7 @@ DecodeResult decode(Bytes payload, Message& out) {
             } else if (side == 'S') {
                 a.side = Side::Sell;
             } else {
-                return {DecodeStatus::Malformed, "Buy/Sell indicator is not 'B' or 'S'"};
+                return malformed("Buy/Sell indicator is not 'B' or 'S'");
             }
             a.shares = r.u32(20);
             a.stock = r.alpha<8>(24);
@@ -258,20 +260,18 @@ DecodeResult decode(Bytes payload, Message& out) {
                 a.has_attribution = true;
                 a.attribution = r.alpha<4>(36);
             }
-            m = a;
             break;
         }
         case 'E': {
-            OrderExecuted e;
+            auto& e = out.emplace<OrderExecuted>();
             e.header = h;
             e.order_ref = r.u64(11);
             e.executed_shares = r.u32(19);
             e.match_number = r.u64(23);
-            m = e;
             break;
         }
         case 'C': {
-            OrderExecutedWithPrice c;
+            auto& c = out.emplace<OrderExecutedWithPrice>();
             c.header = h;
             c.order_ref = r.u64(11);
             c.executed_shares = r.u32(19);
@@ -282,44 +282,39 @@ DecodeResult decode(Bytes payload, Message& out) {
             } else if (printable == 'N') {
                 c.printable = false;
             } else {
-                return {DecodeStatus::Malformed, "Printable flag is not 'Y' or 'N'"};
+                return malformed("Printable flag is not 'Y' or 'N'");
             }
             c.execution_price = r.u32(32);
-            m = c;
             break;
         }
         case 'X': {
-            OrderCancel x;
+            auto& x = out.emplace<OrderCancel>();
             x.header = h;
             x.order_ref = r.u64(11);
             x.cancelled_shares = r.u32(19);
-            m = x;
             break;
         }
         case 'D': {
-            OrderDelete d;
+            auto& d = out.emplace<OrderDelete>();
             d.header = h;
             d.order_ref = r.u64(11);
-            m = d;
             break;
         }
         case 'U': {
-            OrderReplace u;
+            auto& u = out.emplace<OrderReplace>();
             u.header = h;
             u.original_order_ref = r.u64(11);
             u.new_order_ref = r.u64(19);
             u.shares = r.u32(27);
             u.price = r.u32(31);
-            m = u;
             break;
         }
         default:
-            m = OtherMessage{h};
+            out.emplace<OtherMessage>(OtherMessage{h});
             break;
     }
 
-    if (!r.ok()) return {DecodeStatus::Malformed, "field read out of bounds"};
-    out = m;
+    if (!r.ok()) return malformed("field read out of bounds");
     return {};
 }
 

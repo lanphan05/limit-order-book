@@ -409,10 +409,12 @@ bool parse_u64(const char* s, std::uint64_t& out) {
 
 void usage(const char* argv0) {
     std::printf(
-        "usage: %s [--orders N] [--seed S] [--sample-every K]\n"
+        "usage: %s [--orders N] [--seed S] [--sample-every K] [--max-ns-per-op X]\n"
         "  --orders N        total operations (adds + cancels + modifies), default %llu\n"
         "  --seed S          mt19937_64 seed, default %llu\n"
-        "  --sample-every K  time every K-th operation in the latency run, default 1\n",
+        "  --sample-every K  time every K-th operation in the latency run, default 1\n"
+        "  --max-ns-per-op X regression guard: exit 4 if the throughput run's mean is above\n"
+        "                    X ns per operation (CI uses a loose bound; off by default)\n",
         argv0, static_cast<unsigned long long>(kDefaultOps),
         static_cast<unsigned long long>(kDefaultSeed));
 }
@@ -432,6 +434,7 @@ int main(int argc, char** argv) {
     std::uint64_t n_ops = kDefaultOps;
     std::uint64_t seed = kDefaultSeed;
     std::uint64_t every = 1;
+    std::uint64_t max_ns_per_op = 0;  // 0 = no guard
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -444,6 +447,9 @@ int main(int argc, char** argv) {
             ++i;
         } else if (std::strcmp(a, "--sample-every") == 0) {
             ok = parse_u64(v, every) && every > 0;
+            ++i;
+        } else if (std::strcmp(a, "--max-ns-per-op") == 0) {
+            ok = parse_u64(v, max_ns_per_op) && max_ns_per_op > 0;
             ++i;
         } else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
             usage(argv[0]);
@@ -552,5 +558,14 @@ int main(int argc, char** argv) {
                     percentile(v, 50), percentile(v, 99));
     }
 
-    return ok ? 0 : 3;
+    if (!ok) return 3;
+    if (max_ns_per_op != 0) {
+        const double mean_ns = thr.seconds * 1e9 / static_cast<double>(n_ops);
+        const bool pass = mean_ns <= static_cast<double>(max_ns_per_op);
+        std::printf("\nRegression guard: %s (mean %.1f ns/op, limit %llu)\n",
+                    pass ? "PASS" : "FAIL", mean_ns,
+                    static_cast<unsigned long long>(max_ns_per_op));
+        if (!pass) return 4;
+    }
+    return 0;
 }

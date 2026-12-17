@@ -1,8 +1,11 @@
 #include "orderbook/itch_replay.hpp"
 
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <string>
+
+#include "orderbook/replay_timing.hpp"
 
 namespace ob::itch {
 
@@ -71,7 +74,22 @@ std::string format_time_of_day(std::uint64_t ns) {
 
 ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& options) {
     ReplayReport r;
-    FrameReader reader(source);
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    ReplayTiming* const timing = options.timing;
+    TimedSource timed(source);  // used only when timing is on
+    FrameReader reader(timing != nullptr ? static_cast<ByteSource&>(timed) : source);
+    std::uint64_t sample_every = 0;  // 0 = no sampling
+    std::uint64_t countdown = 0;
+    if (timing != nullptr) {
+        timing->clear_results();
+        sample_every = timing->sample_every == 0 ? 1 : timing->sample_every;
+        countdown = sample_every;
+    }
+    auto ns_between = [](Clock::time_point a, Clock::time_point b) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+    };
     Message msg;
     Bytes payload;
 
@@ -122,7 +140,41 @@ ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& 
             r.frames % options.progress_every == 0) {
             options.on_progress(r);
         }
-        const DecodeResult d = decode(payload, msg);
+        bool sampled = false;
+        if (sample_every != 0 && --countdown == 0) {
+            countdown = sample_every;
+            sampled = true;
+        }
+        // Header-first filtering: type and length are checked for every frame; a frame the
+        // filter has no use for is counted from its header alone, without decoding its fields.
+        if (!options.validate_all && payload.size() >= 11) {
+            const char type = static_cast<char>(payload[0]);
+            const auto length = message_length(type);
+            if (length && *length == payload.size()) {
+                const auto locate = static_cast<std::uint16_t>((payload[1] << 8) | payload[2]);
+                std::uint64_t ts = 0;
+                for (std::size_t i = 5; i < 11; ++i) ts = (ts << 8) | payload[i];
+                const auto t0 = sampled ? Clock::now() : Clock::time_point{};
+                if (sink.try_skip(type, locate, ts)) {
+                    if (sampled) timing->skip.add(ns_between(t0, Clock::now()));
+                    ++r.header_only;
+                    if (next_time < times.size()) snapshot_until(ts);
+                    if (options.stop_if && options.stop_if()) {
+                        r.stopped_early = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        DecodeResult d;
+        if (sampled) {
+            const auto t0 = Clock::now();
+            d = decode(payload, msg);
+            timing->decode.add(ns_between(t0, Clock::now()));
+        } else {
+            d = decode(payload, msg);
+        }
         if (d.status != DecodeStatus::Ok) {
             ++r.decode_errors;
             if (options.on_decode_error) {
@@ -138,7 +190,20 @@ ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& 
         if (next_time < times.size()) {
             if (const Header* h = message_header(msg)) snapshot_until(h->timestamp_ns);
         }
-        const bool applied = sink.on_message(msg);
+        bool applied;
+        if (sampled) {
+            const auto t0 = Clock::now();
+            applied = sink.on_message(msg);
+            const std::uint64_t ns = ns_between(t0, Clock::now());
+            if (applied) {
+                timing->apply_routed.add(ns);
+                timing->apply_by_type[payload[0]].add(ns);
+            } else {
+                timing->apply_other.add(ns);
+            }
+        } else {
+            applied = sink.on_message(msg);
+        }
         if (sink.problem_count() != problems) {
             problems = sink.problem_count();
             if (fail("replay problem at frame " + std::to_string(r.frames))) break;
@@ -164,6 +229,16 @@ ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& 
     // nothing more could have arrived.
     if (r.complete()) snapshot_until(UINT64_MAX);
     r.snapshots_missed = times.size() - next_time;
+    if (timing != nullptr) {
+        timing->total_ns = ns_between(started, Clock::now());
+        timing->source_ns = timed.ns();
+        timing->source_bytes = timed.bytes();
+        timing->source_reads = timed.reads();
+        timing->frames = r.frames;
+        timing->decoded = r.frames - r.decode_errors;
+        timing->routed = r.applied_messages;
+        timing->header_only = r.header_only;
+    }
     return r;
 }
 

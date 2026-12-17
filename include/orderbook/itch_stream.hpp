@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,10 @@ class MemorySource final : public ByteSource {
     std::size_t max_chunk_;
 };
 
-// A gzip-compressed file, decompressed incrementally with zlib. (zlib also reads a file that is
+// The inflate library this build uses, e.g. "zlib 1.2.11" or "zlib-ng 2.3.3" (CMake OB_INFLATE).
+const char* inflate_library();
+
+// A gzip-compressed file, decompressed incrementally with zlib (or zlib-ng, see OB_INFLATE). (zlib also reads a file that is
 // not compressed as-is, so an already-decompressed .itch file works too.)
 // A corrupt or cut-off gzip stream is reported as an error, not as a clean end of data.
 class GzipFileSource final : public ByteSource {
@@ -64,6 +68,32 @@ class GzipFileSource final : public ByteSource {
     gzFile_s* file_ = nullptr;
     std::string error_;
 };
+
+// An uncompressed file (e.g. 12302019.NASDAQ_ITCH50, after `gunzip -k`), read with plain
+// read() calls straight into the caller's buffer: no inflate and no extra copy. Read errors
+// are reported, never treated as the end of the data.
+class RawFileSource final : public ByteSource {
+  public:
+    explicit RawFileSource(const std::string& path);
+    ~RawFileSource() override;
+    RawFileSource(const RawFileSource&) = delete;
+    RawFileSource& operator=(const RawFileSource&) = delete;
+
+    bool is_open() const { return fd_ >= 0; }
+    std::ptrdiff_t read(std::uint8_t* dst, std::size_t n) override;
+    std::string error() const override { return error_; }
+
+  private:
+    int fd_ = -1;
+    std::string error_;
+};
+
+// Opens an ITCH file by content, not by name: a file that starts with the gzip magic bytes
+// (1f 8b) is read through GzipFileSource, anything else through RawFileSource. Returns
+// nullptr and sets `error` if the file cannot be opened. `kind`, if not null, receives
+// "gzip" or "raw".
+std::unique_ptr<ByteSource> open_itch_file(const std::string& path, std::string& error,
+                                           const char** kind = nullptr);
 
 enum class FrameStatus : std::uint8_t {
     Frame,             // `payload` holds one message

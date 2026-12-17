@@ -494,3 +494,67 @@ TEST(GzipFileSource, MissingFileDoesNotOpen) {
     GzipFileSource src(testing::TempDir() + "does_not_exist.gz");
     EXPECT_FALSE(src.is_open());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Raw (already decompressed) files and opening by content.
+// ---------------------------------------------------------------------------------------------
+namespace {
+std::string write_raw(const std::string& name, const std::vector<std::uint8_t>& data) {
+    const std::string path = testing::TempDir() + name;
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    EXPECT_NE(f, nullptr);
+    EXPECT_EQ(std::fwrite(data.data(), 1, data.size(), f), data.size());
+    std::fclose(f);
+    return path;
+}
+}  // namespace
+
+TEST(RawFileSource, ScansTheSameAsTheGzipOfTheSameBytes) {
+    std::vector<Msg> msgs = {system_event('O'), stock_directory(13, "AAPL")};
+    for (std::uint64_t i = 0; i < 3000; ++i) msgs.push_back(add_order(13, i, 'B', 1, "AAPL", 1));
+    const auto data = frames(msgs);
+    const std::string raw = write_raw("itch_raw.itch", data);
+    const std::string gz = write_gzip("itch_raw.gz", data);
+
+    std::string error;
+    const char* kind = nullptr;
+    auto raw_src = open_itch_file(raw, error, &kind);
+    ASSERT_NE(raw_src, nullptr) << error;
+    EXPECT_STREQ(kind, "raw");
+    auto gz_src = open_itch_file(gz, error, &kind);
+    ASSERT_NE(gz_src, nullptr) << error;
+    EXPECT_STREQ(kind, "gzip");
+
+    const ScanReport a = scan(*raw_src, ScanOptions{"AAPL", 0});
+    const ScanReport b = scan(*gz_src, ScanOptions{"AAPL", 0});
+    EXPECT_EQ(a.frames, 3002u);
+    EXPECT_EQ(a.frames, b.frames);
+    EXPECT_EQ(a.bytes_consumed, data.size());
+    EXPECT_EQ(a.bytes_consumed, b.bytes_consumed);
+    EXPECT_EQ(a.final_status, FrameStatus::EndOfStream);
+    EXPECT_EQ(a.ticker.live_orders_at_end, b.ticker.live_orders_at_end);
+    std::remove(raw.c_str());
+    std::remove(gz.c_str());
+}
+
+TEST(RawFileSource, CutOffRawFileIsATruncatedFrame) {
+    auto data = frames({system_event('O'), stock_directory(13, "AAPL")}, false);
+    data.resize(data.size() - 5);  // cut inside the last frame
+    const std::string raw = write_raw("itch_cut.itch", data);
+    RawFileSource src(raw);
+    ASSERT_TRUE(src.is_open());
+    const ScanReport r = scan(src, {});
+    EXPECT_EQ(r.frames, 1u);
+    EXPECT_EQ(r.final_status, FrameStatus::TruncatedPayload);
+    std::remove(raw.c_str());
+}
+
+TEST(RawFileSource, MissingFileIsReportedByTheOpener) {
+    std::string error;
+    EXPECT_EQ(open_itch_file(testing::TempDir() + "does_not_exist.itch", error), nullptr);
+    EXPECT_NE(error.find("cannot open"), std::string::npos);
+    RawFileSource src(testing::TempDir() + "does_not_exist.itch");
+    EXPECT_FALSE(src.is_open());
+    std::uint8_t b = 0;
+    EXPECT_EQ(src.read(&b, 1), -1);
+}

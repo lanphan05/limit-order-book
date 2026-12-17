@@ -70,10 +70,16 @@ struct SystemEventRecord {
 // phase from System Events and the latest timestamp.
 class FeedState {
   public:
+    // A day has six System Events; room for them up front keeps the end of the day (the last
+    // three arrive after 16:00) free of allocation.
+    FeedState() { system_events_.reserve(16); }
+
     // Handles market-wide messages. For a Stock Directory message, registers it and returns it
     // only if it was newly Added (a stock the caller has not seen); nullptr otherwise. Rejected
     // and repeated entries are counted by result, never routed.
     const StockDirectory* observe(const Message& msg);
+    // What observe() records for a message it has no other use for: its timestamp.
+    void note_timestamp(std::uint64_t ts) { last_ts_ = ts; }
 
     // Forgets the directory, phase, events and counters: a new trading day starts from nothing.
     void reset();
@@ -117,6 +123,13 @@ class StockFilter {
     virtual void reset() = 0;
     // Replay problems so far, over all books (see ReplayStats::problems).
     virtual std::uint64_t problem_count() const = 0;
+    // Header-first filtering (Stage 3): called with a frame's type, stock locate and timestamp
+    // before its fields are decoded. Returns true if the filter certainly has no use for the
+    // message and has counted it exactly as on_message would have; replay() then skips the
+    // field decode. The default keeps every message.
+    virtual bool try_skip(char /*type*/, std::uint16_t /*locate*/, std::uint64_t /*ts*/) {
+        return false;
+    }
 };
 
 // Replays ONE ticker. The ticker is stored at construction and resolved to its stock locate when
@@ -133,6 +146,17 @@ class SingleStockFilter final : public StockFilter {
     bool on_message(const Message& msg) override;
     bool check_invariants(std::string* error) const override;
     void reset() override;
+    // Once the ticker's locate is known, a stock message with another locate is only counted
+    // (other_stock_messages), so it can be skipped. System Event and Stock Directory messages,
+    // locate 0, and everything before the ticker resolves still go through on_message.
+    bool try_skip(char type, std::uint16_t locate, std::uint64_t ts) override {
+        if (!locate_ || locate == *locate_ || locate == 0 || type == 'S' || type == 'R') {
+            return false;
+        }
+        feed_.note_timestamp(ts);
+        ++other_stock_messages_;
+        return true;
+    }
 
     // Called for every E and C that executed shares of a resting order.
     std::function<void(const Execution&)> execution_listener;

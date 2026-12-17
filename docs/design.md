@@ -632,3 +632,371 @@ Write one entry per decision or optimization. Interviewers love this.
   `OrderBook` and `replay()` signatures unchanged; `--snapshot-csv` still accepted; the snapshot
   CSV layout changed in step 7 (documented); `StockFilter` gained `problem_count()`, which only
   affects implementations outside this repo (there are none).
+
+### 2026-12-17: Stage 3, step 0: replay measurement tooling (`--timing`, `ob_replay_bench`)
+- **Context:** Stage 3 needs before/after numbers for the ITCH replay path, split by phase.
+  Until now there was one wall-clock total (gunzip + decode + routing + book) and a synthetic
+  benchmark of the live matching path only. Plan: `docs/performance-plan.md`, step 0.
+- **Options considered:** a clock pair around every phase of every frame (exact, but 268.7 M
+  frames x 4 clock reads adds seconds and distorts the result); a sampling profiler only (no
+  per-message percentiles, platform specific); exact timing where it is cheap plus sampling
+  where it is not (chosen).
+- **Choice and why:**
+  1. `TimedSource` wraps the input `ByteSource` and times every `read()`. That is where gunzip
+     and file I/O happen, about 7,900 reads of 1 MiB per day, so the decompression time is
+     exact at negligible cost.
+  2. `replay()` takes an optional `ReplayTiming*`. Every Nth frame (default 64) it times
+     `decode()` and `StockFilter::on_message()` separately into fixed-size log-linear
+     histograms (`LatencyHistogram`: exact below 64 ns, 32 buckets per power of two above, so
+     about 3%; no allocation per sample). Routed messages are also kept per ITCH type.
+     Whole-run decode and book totals are estimated as (mean sample - mean clock overhead) x
+     frames; framing and the loop are the difference. Off by default: the default path gains
+     one predictable branch per frame.
+  3. The clock steps in 41 ns on this VM (as on Apple Silicon), so most decode samples read 0
+     or 41 ns. A single sample is meaningless at that scale, but the mean of many quantised
+     samples is still unbiased. That is why estimates subtract the *mean* back-to-back overhead
+     (about 23 ns here), not the median (41 ns). Percentiles are printed raw.
+  4. `ob_replay_bench` loads N frames into memory once (outside timing), then runs 1 warm-up
+     and R timed `replay()` calls through the production code path (`MemorySource` ->
+     `FrameReader` -> `decode` -> filter -> engine -> book), each with a fresh filter built
+     outside the timing. It refuses to report if any run's counts differ. With
+     `--sample-every K` it adds one separate timing run, so sampling never perturbs the
+     throughput runs. Modes: `--ticker`, `--all-symbols`, `--decode-only`.
+- **Verification:** 182 unit tests (172 + 10 new) pass in Release and with ASan/UBSan;
+  `benchmark_smoke` passes; the real-data test passes 7/7. On a 1.5 GB raw prefix, the AAPL
+  snapshot CSV, the all-symbols summary CSV and both text summaries are byte-identical to the
+  Stage 2 build (timing lines excluded). Default-path cost: AAPL replay of the prefix, 7
+  alternating runs each, median 1.789 s before vs 1.806 s after, inside the run-to-run noise.
+- **Result (Stage 3 baseline, before any optimisation):** device VM, Ubuntu 22.04 aarch64,
+  4 vCPU, 3.9 GB, GCC 11.4 `-O3 -DNDEBUG`, compiled by hand with the CMake flags (no CMake on
+  the VM). Primary-machine (M3 Pro) numbers still to be taken with the same commands.
+
+  | Run | Result |
+  | --- | --- |
+  | `ob_itch_replay <day>.gz --ticker AAPL --timing` | 50.3 s total: **decompression + file reads 40.4 s (80%, exact, 204 MB/s out)**, decode about 4.9 s (10%), routing + book about 2.2 s (4%), framing + loop + timers 2.8 s (6%). RSS 13.6 MB |
+  | `ob_replay_bench --decode-only --frames 20M --runs 5` | median **0.533 s** (0.532 to 0.541): 37.5 M frames/s, 26.6 ns/frame |
+  | `ob_replay_bench --ticker AAPL --frames 20M` | median **0.709 s** (0.701 to 1.494): 28.2 M frames/s; 131,410 AAPL messages applied |
+  | `ob_replay_bench --all-symbols --frames 20M` | median **8.79 s** (8.22 to 9.02): 2.27 M msgs/s, 440 ns/msg; 1,681,261 orders resting at the end; RSS 948 MB including the 646 MB buffer |
+  | All symbols, timing run (every 64th frame) | routing + book **93%** (7.85 of 8.42 s), decode 4.6%, input 0.5%. Applied message latency p50 251 ns, p90 927, p99 1,631, p99.9 4,863 (raw samples) |
+  | AAPL, same full-day timing run | applied message latency p50 211 ns, p99 1,471, p99.9 6,015 (23,957 samples); by type, p50: A 251, D 167, E 167, U 375 ns |
+
+  Reading it: a single ticker is bound by gunzip (80% of the day); once the input is in
+  memory, decode is about 27 ns/frame and AAPL's book is a small extra. All symbols are bound
+  by the books: about 400 ns per applied message, with a long tail, against 27 ns to decode it.
+  That matches the plan's order: step 1 (input) for single-ticker wall time, step 3 (book data
+  structures) for all symbols.
+- **Measurement limitations:** a shared VM (single runs vary up to 2x; medians of 5 were stable
+  to about 1% in decode-only mode and about 10% in all-symbols mode); clock step 41 ns; the
+  bench's RSS includes its input buffer; the full-day file is read from the host's folder.
+
+### 2026-12-17: Stage 3, step 1a: gunzip on a reader thread (`--reader-thread`)
+- **Context:** step 0 showed a single-ticker day spends about 80% of its time inside zlib
+  (`ob_itch_replay --timing`: 40.4 of 50.3 s), with decode, routing and the book doing the
+  other 10 s on the same thread. Faster inflate libraries are on hold (no new dependencies
+  until Lan decides), so the first lever is overlap.
+- **Options considered:** a lock-free single-producer single-consumer ring (no locks, but
+  more code to get right, and the handoff happens only ~7,900 times a day, so a lock costs
+  nothing measurable); a mutex + two condition variables over a ring of 1 MiB chunks (chosen);
+  reading on the replay thread with read-ahead hints (does not move the CPU work of inflate).
+- **Choice and why:** `ThreadedSource` wraps any `ByteSource`. The background thread is the
+  only one to touch the inner source; it fills free chunks and publishes them under the lock.
+  The consumer copies out of the chunk at the head and returns it when empty. Errors keep
+  `GzipFileSource`'s contract: bytes before the error first, then -1 with the same message.
+  The destructor stops and joins. Opt-in through `--reader-thread`, because the all-symbols
+  results below were not conclusive.
+- **Verification:** 6 new tests (188 unit tests); all pass in Release, ASan/UBSan and
+  ThreadSanitizer (the 6 threaded tests run 3 times under TSan, clean). CI gains a TSan job.
+  The AAPL snapshot CSV and summary on the 1.5 GB prefix, and the all-symbols summary on the
+  first 50 M frames of the day, are identical with and without the thread.
+- **Result (device VM, GCC 11.4 -O3, full day, `--ticker AAPL`, wall time):**
+
+  | Pair | without | with `--reader-thread` |
+  | --- | --- | --- |
+  | 1 | 53.24 s | 44.72 s |
+  | 2 | 58.75 s | 44.86 s |
+  | 3 | 57.07 s | 42.83 s |
+
+  Median 57.1 s -> 44.7 s, **about 22% less wall time**, at the same total CPU (46 to 49 s of
+  user time either way). It is now bound by the input thread alone: with `--timing`, the
+  replay thread waits 39 of 51 s for input. Note that the same unthreaded command took 50 s
+  earlier the same day: this VM drifts by 10 to 15% over hours, which is why only
+  back-to-back pairs are compared here.
+
+  All symbols, first 50 M frames (book-bound, gunzip about 8 s): 36.8 -> 39.8 s, 39.5 -> 43.7 s,
+  and 45.3 -> 30.9 s in a `--timing` pair. Mixed: the book thread's own time varied from 30 to
+  35 s between identical runs, more than the 8 s that overlap could save. Measure on the M3 Pro
+  before making it the default for either mode.
+- **Next for decompression (needs Lan's decision):** a faster inflater (zlib-ng, ISA-L) would
+  now cut the single-ticker wall time directly, since gunzip is the critical path.
+
+### 2026-12-17: Stage 3, step 2 (part): decode straight into the output message
+- **Context:** `decode()` filled a local struct, copied it into a local `Message`, then copied
+  that into `out`: two copies of up to ~64 bytes per frame, 268.7 M times a day.
+- **Choice:** each case now constructs its alternative in place with `out.emplace<T>()`.
+  Every error path resets `out` to `std::monostate`, as before (the decoder tests check it).
+- **Result:** `ob_replay_bench --decode-only --frames 10000000 --runs 7`, two alternating
+  pairs: median 0.274 / 0.257 s before, 0.256 / 0.251 s after, so about 2 to 5% (25.1 to
+  25.6 ns/frame). Small, and close to the noise.
+- **Why the rest of step 2 waits:** with `--reader-thread`, decode already overlaps gunzip, so
+  a faster decoder no longer shortens a single-ticker day; the input thread is the critical
+  path. Header-first filtering (and its `--validate-all` question) only pays off after a
+  faster inflater, which needs Lan's decision. Step 3 (the books, 93% of all-symbols time)
+  comes first.
+
+### 2026-12-17: Stage 3, step 3a/3b: order pool, intrusive FIFO levels, flat hash index
+- **Context:** step 0 measured all-symbols replay as 93% routing + book (about 400 ns per
+  applied message, against 27 ns to decode it). Every add allocated a `std::list` node and an
+  `unordered_map` node; every delete freed both; every lookup chased a bucket pointer.
+- **Options considered:** a third-party flat map (`boost::unordered_flat_map`,
+  `ankerl::unordered_dense`: no new dependencies until Lan decides); `std::pmr` pool resources
+  under the existing containers (keeps the node layout and pointer hops); an in-house pool +
+  index (chosen).
+- **Choice and why:**
+  - Orders live in a `std::vector<Node>` pool, reused through a free list. A node is the
+    `Order` plus prev/next pool indices and a pointer to its level (48 B).
+  - Each level is `{head, tail, count}`: an intrusive FIFO through the pool. Levels stay in the
+    same `std::map`s (best first); their nodes never move, so a pool node can point at its
+    level, and a copy of the book re-points them (`relink_levels`). Moves keep the map nodes.
+  - `detail::FlatIndex`: order id -> pool index, linear probing, power-of-two capacity, load
+    at most 1/2, Fibonacci hashing (ITCH refs are nearly sequential), backward-shift deletion so
+    no tombstones build up over a day. It only grows in `reserve_one()`, which runs before
+    anything changes, so an allocation failure leaves the book unchanged (as before).
+  - Public API and every documented guarantee unchanged: FIFO kept on reduce, priority lost on
+    replace even at the same price, no allocation on replace unless a new level opens,
+    explicit `ReplayResult`s, `find()` valid until the next change.
+  - `check_invariants` now also checks prev links, level counts and tails, each node's level
+    pointer, and that every pool node is either resting or on the free list.
+- **Verification:** 5 new tests in `tests/order_pool_test.cpp` (193 unit tests): FlatIndex
+  against `std::unordered_map` over 200,000 random inserts and erases on clustered keys; 60,000
+  random replay operations against a naive reference model, invariants after every one and the
+  full FIFO order of both sides compared every 2,000 (read by sweeping a copy with a market
+  order); copies independent; freed nodes reused. Release and ASan/UBSan pass;
+  `benchmark_smoke` passes; the real-data test passes 7/7 (recorded statistics unchanged). On
+  the 1.5 GB prefix the AAPL snapshot CSV, the all-symbols summary CSV and both text
+  summaries are byte-identical to Stage 2.
+- **Result (device VM, GCC 11.4 -O3, back-to-back):**
+
+  | Benchmark | before (step 2) | after | change |
+  | --- | --- | --- | --- |
+  | `ob_replay_bench --all-symbols --frames 20000000 --runs 5` | 8.875 s (8.64 to 12.78) | **5.794 s** (5.48 to 6.93) | -35%, 444 -> 290 ns/msg |
+  | same, 10 M frames, two alternating pairs | 3.143 / 3.224 s | 2.434 / 1.923 s | -23% to -40% |
+  | max RSS of that 20 M run, minus the 646 MB input buffer | 300 MB | 272 MB | -9% (1.68 M orders resting) |
+  | `ob_benchmark` (live matching), default 1 M ops | 10.86 M ops/s, p99 291 ns | **17.25 M ops/s**, p99 209 ns | +59% |
+  | `ob_benchmark --orders 1000000 --seed 1` | 10.84 M ops/s | 19.71 M ops/s | +82% |
+
+  The full-file single-ticker time does not move: it is bound by gunzip (step 1).
+- **What is left:** with `--timing`, all-symbols is still 91% routing + book, mean 415 ns per
+  applied message (p50 251 ns). With 8,906 books and 1.7 M orders, most of that is cache
+  misses: the book's map root, the `std::map` walk to the price level on every add (O(log L)
+  pointer hops), the pool node and the index slot. Step 3c (levels in a contiguous sorted
+  array) targets the map walk.
+
+### 2026-12-17: Stage 3, step 3c: price levels in sorted arrays instead of `std::map`
+- **Context:** after 3a/3b, all-symbols replay was still 91% routing + book. Every add walked
+  a `std::map` to its price level (O(log L) node hops, each a likely cache miss across 8,906
+  books), and every new level allocated a map node.
+- **Options considered:** a price-indexed array per book (O(1), but ITCH prices run from
+  $0.0001 to BRK.A's six figures, so the array would need a sliding window and a fallback); a
+  B-tree (another dependency or a lot of code); a sorted `std::vector` per side with the best
+  price at the back (chosen: simple, contiguous, and the top of the book is where the action is).
+- **Choice and why:**
+  - Each side is a `std::vector<{price, level index}>`: bids ascending, asks descending, so
+    the best level is `back()` and an emptied best level is a `pop_back()`.
+  - Lookups scan the last 8 entries from the back, then binary search the rest. A first
+    version that only checked `back()` before a full binary search made the live-matching
+    benchmark 10 to 20% slower (its adds land 0..49 ticks behind the best); the short scan
+    removed that.
+  - Levels live in their own pool with a free list; nodes refer to levels by index, so the
+    book copies and moves with the defaults again (the 3b `relink_levels` copy constructor is
+    gone).
+  - All room (index, node pool, level pool, ladder) is reserved before any change, so an
+    allocation failure still leaves the book unchanged.
+  - `check_invariants` adds: ladders strictly ordered, each ladder entry's level holds that
+    price, and every level is in use or free.
+- **Verification:** all 193 unit tests (including the 60,000-operation differential test)
+  pass in Release and ASan/UBSan; `benchmark_smoke` passes; the real-data test passes 7/7;
+  AAPL snapshot CSV, all-symbols summary CSV and both text summaries on the 1.5 GB prefix are
+  byte-identical to Stage 2.
+- **Result (device VM, back-to-back, `ob_replay_bench --all-symbols`):**
+
+  | Run | 3b (`std::map` levels) | 3c (sorted arrays) |
+  | --- | --- | --- |
+  | 20 M frames, 7 runs (first version, back() check only) | 5.735 s (min 5.45) | 4.809 s (min 4.24) |
+  | 20 M frames, 7 runs (final, 8-entry scan) | 7.476 s (min 7.02) | **5.276 s** (min 4.24) |
+  | `ob_benchmark` default, two alternating pairs | 17.28 / 17.48 M ops/s | 16.76 / 17.58 M ops/s |
+
+  So **16 to 29% less time** for all symbols (and about 40% less than the 8.88 s Stage 2
+  number from the same command earlier in the day), with live matching unchanged. Memory is
+  unchanged within noise (918 vs 924 MB including the 646 MB input buffer).
+
+### 2026-12-17: Stage 3, step 1b: zlib-ng as the inflate library (`OB_INFLATE`)
+- **Context:** after step 1a a single-ticker day is bound by gunzip on the input thread. Lan
+  approved new libraries on 2026-12-17.
+- **Options considered:** zlib-ng (zlib-compatible streaming API, SIMD inflate for arm64 and
+  x86, packaged by Homebrew); Intel ISA-L `igzip` (often faster on x86, needs nasm and autotools
+  to build, a different API); libdeflate (whole-buffer only: the day is one 8.25 GB gzip
+  member, so it cannot stream it). zlib-ng chosen.
+- **Choice and why:**
+  - zlib-ng's native API (`zng_gzopen`, `zng_gzread`, ...) behind a one-line macro in
+    `src/itch_stream.cpp`. The native API, rather than its zlib-compat build, means it installs
+    next to the system zlib without symbol clashes; zlib stays linked for the decoder tests,
+    which write `.gz` fixtures.
+  - CMake `OB_INFLATE`: `auto` (default: zlib-ng if `zlib-ng.h` and `libz-ng` are found, else
+    zlib), `zlib`, or `zlib-ng` (fails if missing). CI keeps working without zlib-ng.
+  - `inflate_library()` reports the library and version; `--timing` and `ob_replay_bench`
+    print it, so a number can always be tied to the build.
+- **Verification:** with zlib-ng (2.3.3, built from source with its `configure`, `-O2`, NEON
+  and ARMv8 CRC enabled), all 193 unit tests pass, including the truncated and corrupt `.gz`
+  tests, which must report the same statuses; the real-data test passes 7/7 (37.7 s); the AAPL
+  summary of the full day is identical to the zlib build's, timing lines excluded.
+- **Result (device VM, full day, `--ticker AAPL`, wall time):**
+
+  | Build | plain | `--reader-thread` |
+  | --- | --- | --- |
+  | zlib 1.2.11 | 51.58 s | 45.83 / 42.62 s |
+  | zlib-ng 2.3.3 | 35.19 / 34.14 s | **28.08 / 25.84 s** |
+
+  Raw inflate alone (throwaway probe, whole file, 1 MiB reads): zlib 42.1 s (196 MB/s out),
+  zlib-ng 30.9 s (267 MB/s), **27% less**. Against the Stage 2 behaviour (zlib, no thread),
+  the AAPL day is now about **half the time**. The remaining wall time is the input thread's
+  inflate plus file reads; the next lever would be a pre-decompressed file (question 2 in the
+  plan, still unanswered) or parallel inflate (not possible for a single gzip member without an
+  index).
+
+### 2026-12-17: Stage 3, step 1c and step 2: raw `.itch` input and header-first filtering
+- **Context:** after step 1b, gunzip still sets the pace of a single-ticker day. Lan approved
+  keeping a decompressed copy of the day for benchmarks and skipping validation of messages
+  the replay does not use (2026-12-17, questions 2 and 3 of the plan).
+- **Raw input (1c):**
+  - Stage 2 could already read a raw file, because `gzread` passes non-gzip bytes through, but
+    it still copies them through zlib's buffers. `RawFileSource` reads with POSIX `read()`
+    (retrying on `EINTR`) and asks the kernel for sequential read-ahead (`posix_fadvise`).
+  - `open_itch_file()` picks the source from the first two bytes (`1f 8b` is gzip), so a file
+    is never misread because of its name. All four apps use it.
+- **Header-first filtering (2):**
+  - Before decoding, the replay reads the type byte, the locate (bytes 1-2) and the timestamp
+    (bytes 5-10). If the frame's length is the one its type requires, the filter gets a chance
+    to skip it through `StockFilter::try_skip()`.
+  - Only `SingleStockFilter` skips, and only once the ticker is resolved, and never locate 0
+    (market-wide messages), `S` (system events) or `R` (the directory). A skipped frame counts
+    as another stock's message and moves the snapshot clock, exactly as a decoded one did.
+  - A wrong length is still a decode error, because the length check comes first.
+  - The one change: a bad field inside another stock's message (a side byte of `X`, say) is
+    no longer a decode error. `--validate-all` (both apps) restores full decoding of every
+    frame. `--timing` reports the skips separately.
+- **Verification:** 200 unit tests pass (55 + 35 + 110), including 3 `RawFileSource` tests, 3
+  `HeaderFirst` tests and a timing test for `--validate-all`. On the first 48,058,456 frames
+  of the day (raw file, `--limit`), the AAPL snapshot CSV (`--snapshot-every 500
+  --check-every 1000`), the AAPL summary and the all-symbols summary CSV are byte-identical to
+  the Stage 2 build, timing lines excluded; with `--validate-all` too. The full-day AAPL
+  summary from the raw file equals the one from the `.gz`.
+- **Result (device VM, Release, wall time):**
+
+  | Run | Time |
+  | --- | --- |
+  | AAPL, first 48M frames, raw file: Stage 2 build | 10.83 s |
+  | same, now (header-first) | **1.27 s** |
+  | same, now with `--validate-all` | 2.25 s |
+  | All symbols, first 48M frames, raw file: Stage 2 build / now | 38.42 s / **12.26 s** |
+  | AAPL full day, `.gz`, zlib-ng: plain / `--reader-thread` | 28.91 s / 26.01 s |
+  | AAPL full day, `.gz`, zlib, `--reader-thread` | 44.21 s |
+  | AAPL full day, raw file, zlib-ng build: plain | 9.95 / 7.07 s |
+  | AAPL full day, raw file, `--reader-thread` | **6.49 / 6.72 s** |
+  | AAPL full day, raw file, `--validate-all` | 12.74 s |
+
+  `ob_replay_bench --ticker AAPL`, 20M frames in memory: 0.726 s with `--validate-all`
+  (36.3 ns/frame), **0.228 s** without (11.4 ns/frame), 3.2x.
+  The raw full day is now bound by reading 8.25 GB from disk (about 1.25 GB/s; the VM has
+  3.9 GB of RAM, so the file is never fully cached). Plan target 5 (under 15 s from a raw file,
+  at least 40% less than Stage 2 from the `.gz`) is met: 26.0 s vs 51.6 s from the `.gz`
+  (50% less), 6.5 s from the raw file.
+
+### 2026-12-17: Stage 3, step 4: latency by message type, and allocation counts
+- **Context:** plan target 7 asks for replay p99 per message type and a steady state with no
+  per-message heap allocation.
+- **Latency by type:** `--timing` (both apps) already keeps one histogram per ITCH type for
+  messages applied to a book. Published here from `ob_replay_bench`, first 20M frames of the
+  day in memory, Release, device VM. Raw samples in ns, each including one clock read (mean
+  21 ns, step 41 ns, so anything under about 80 ns is at the clock's resolution):
+
+  | AAPL, every frame sampled | n | p50 | p90 | p99 | p99.9 |
+  | --- | --- | --- | --- | --- | --- |
+  | decode | 140,323 | 42 | 42 | 83 | 125 |
+  | header-only skip (other stocks) | 19,859,677 | 41 | 42 | 42 | 42 |
+  | applied, all types | 131,410 | 85 | 295 | 799 | 1,375 |
+  | `A` add order | 70,903 | 125 | 295 | 847 | 1,503 |
+  | `D` delete | 45,749 | 83 | 167 | 423 | 1,007 |
+  | `U` replace | 8,143 | 463 | 671 | 959 | 2,559 |
+  | `E` executed | 5,079 | 83 | 167 | 423 | 847 |
+
+  | All symbols, every 16th frame | n | p50 | p90 | p99 | p99.9 |
+  | --- | --- | --- | --- | --- | --- |
+  | decode | 1,250,000 | 42 | 42 | 83 | 85 |
+  | applied, all types | 1,249,443 | 125 | 423 | 751 | 1,823 |
+  | `A` add order | 502,095 | 167 | 335 | 671 | 2,431 |
+  | `D` delete | 437,272 | 125 | 463 | 751 | 959 |
+  | `U` replace | 109,159 | 251 | 639 | 1,007 | 1,791 |
+  | `F` add order with MPID | 53,808 | 167 | 463 | 1,183 | 6,015 |
+  | `X` cancel | 41,502 | 42 | 167 | 423 | 591 |
+
+  `U` is the slowest because it is a delete plus an add, often at a new price level.
+- **Allocation counts:** `ob_replay_bench` replaces the global `operator new` with a counting
+  one and reports, for each timed replay, the allocations and bytes, and how many allocations
+  came after the replay reached the middle of the buffer (noted at the first 1 MiB read past
+  the middle, so it costs one load per MiB).
+- **What it found:** the first numbers showed 733,842 allocations in the second half of the
+  all-symbols run. A backtrace probe traced 86% of them to `OrderBook::check_invariants`, which
+  runs once over every book at the end of each replay: it built a `std::string` naming each
+  level and each order before checking them, even when nothing failed. The messages are now
+  built only on failure. The check itself is unchanged.
+- **Result (20M frames in memory, 3 runs, median):**
+
+  | Mode | Before | After |
+  | --- | --- | --- |
+  | AAPL: allocations / in the second half | 22,617 / 4,725 | 17,892 / **0** |
+  | All symbols: allocations / in the second half | 948,335 / 733,842 | 220,189 / 5,696 |
+  | All symbols: median time | 6.414 s | **4.823 s** |
+  | Decode only: allocations | 1 (the 1 MiB read window) | 1 |
+
+  The remaining allocations, traced the same way, are all capacity growth: the order pool, the
+  level pool and the ladders doubling, the index rehashing, and new books when a stock first
+  appears. They happen when a book reaches a new high-water mark, not per message, and stop
+  once the books reach their working size (the AAPL run's second half has none). The AAPL
+  first-half allocations are mostly the stock directory (one entry per `R` message).
+  All tests pass, and the all-symbols summary CSV on the 48M-frame prefix is unchanged.
+
+### 2026-12-17: Stage 3, step 6: performance regression guard in CI
+- **Context:** the gains of steps 1 to 4 should not quietly disappear. CI has no market data
+  and runs on shared machines whose speed varies.
+- **Options considered:** exact instruction counts (`perf stat` or valgrind; not available on
+  GitHub's hosted runners without extra setup, and slow); tight time limits (flaky on shared
+  runners); loose time limits plus checks that do not depend on the machine. The last chosen.
+- **Choice:**
+  - `ob_itch_synth` (built from the test fixtures) writes a deterministic synthetic ITCH day:
+    K stocks, an opening book of L orders per stock at every price it will use, then N random
+    adds, deletes, cancels, executions and replaces that never cross and never exceed L live
+    orders per stock. So every book reaches its working size before the random flow starts.
+  - `ob_replay_bench --max-ns-per-frame X --max-late-allocs N` and
+    `ob_benchmark --max-ns-per-op X` exit 4 when a limit is broken.
+  - ctest (every build, sanitizers included): `replay_alloc_guard_ticker` and
+    `replay_alloc_guard_all_symbols`, 0 allocations allowed in the second half.
+  - CI job `perf-guard` (Release): 4M-message day, 5 runs each.
+- **Machine-independent part:** the allocation check. Getting it to 0 took two changes: the
+  `FeedState` reserves room for the day's System Events (the closing three arrived after the
+  midpoint and grew the vector), and the generator's opening book (without it, a book could
+  meet its 33rd price level late in the run and grow its ladder, which is correct behaviour
+  but not a steady state). Checked for seeds 1, 2, 3 and 7 at 200k and 1M messages: 0 late
+  allocations in both modes, every time. Under ASan/UBSan too.
+- **Limits (device VM, median of 5, 4M messages, 200 stocks):**
+
+  | Run | Measured | CI limit |
+  | --- | --- | --- |
+  | one ticker (SYN0) | 18.6 ns/frame | 80 |
+  | all symbols | 122.2 ns/frame | 500 |
+  | decode only | 31.2 ns/frame | 120 |
+  | `ob_benchmark --orders 2000000` | 54.0 ns/op | 200 |
+
+  About 4x headroom, so a shared runner's noise does not fail the job. The time limits catch
+  only gross regressions (several times slower); smaller ones show up in the numbers the job
+  prints, not as failures. Per-message allocation always fails, whatever the machine.
+  If the first CI runs show a different baseline, the limits should be retuned from them.

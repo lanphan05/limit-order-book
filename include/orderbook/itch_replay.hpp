@@ -31,6 +31,7 @@
 namespace ob::itch {
 
 struct ReplayReport;
+struct ReplayTiming;  // replay_timing.hpp
 
 // A frame that could not be decoded (it is skipped).
 struct DecodeIssue {
@@ -67,11 +68,25 @@ struct ReplayOptions {
     // Called every `progress_every` frames (0 = never) with the report so far.
     std::uint64_t progress_every = 0;
     std::function<void(const ReplayReport&)> on_progress;
+
+    // Optional measurements (Stage 3): when set, replay() times every source read and samples
+    // decode and on_message every timing->sample_every frames. Off (null) by default; what the
+    // replay computes is the same either way.
+    ReplayTiming* timing = nullptr;
+
+    // Every frame's type and length are always checked. With validate_all = false (the
+    // default), a frame the filter has no use for (another stock's message once the ticker is
+    // resolved) skips the field decode, so a bad field value in it (a side that is not B or S,
+    // say) is not reported. true decodes and validates every frame, as Stage 2 did.
+    bool validate_all = false;
 };
 
 struct ReplayReport {
     std::uint64_t frames = 0;
     std::uint64_t decode_errors = 0;  // truncated + malformed + unsupported frames (skipped)
+    // Frames whose type and length were checked but whose fields were not decoded, because the
+    // filter had no use for them (StockFilter::try_skip). 0 with validate_all.
+    std::uint64_t header_only = 0;
     FrameStatus final_status = FrameStatus::EndOfStream;
     std::string source_error;
     bool stopped_at_limit = false;
