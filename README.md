@@ -85,6 +85,26 @@ before and after each sampled call. The workload is the same on any compiler (no
 `std::uniform_int_distribution`). Results and limitations are in
 [docs/design.md](docs/design.md). This is **not** an ITCH replay.
 
+### Replay measurement (Stage 3)
+
+Two tools measure the ITCH replay path itself. The plan they serve is in
+[docs/performance-plan.md](docs/performance-plan.md).
+
+```bash
+# Phase breakdown + sampled per-message latency percentiles for a real replay
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --timing [--sample-every 64]
+
+# In-memory benchmark: load N frames once, then 1 warm-up + R timed replays (no gunzip, no disk)
+./build/ob_replay_bench data/12302019.NASDAQ_ITCH50.gz --all-symbols --frames 20000000 --runs 5
+./build/ob_replay_bench data/12302019.NASDAQ_ITCH50.gz --ticker AAPL --sample-every 64
+./build/ob_replay_bench data/12302019.NASDAQ_ITCH50.gz --decode-only
+```
+
+`--timing` times every read of the input exactly (that is where gunzip happens) and samples
+`decode()` and the filter + book call on every Nth frame. Decode and book totals are estimates
+from those samples; the rest is the difference. Without `--timing` the output is unchanged.
+`ob_replay_bench` checks that every run produced the same counts before it reports a time.
+
 ## Historical Market Data Replay
 
 The order book is rebuilt, one message at a time, from a real day of Nasdaq data: every order
@@ -533,6 +553,8 @@ apps/benchmark.cpp                Synthetic throughput/latency benchmark (ob_ben
 apps/itch_stats.cpp               ITCH message counter (ob_itch_stats)
 apps/itch_replay.cpp              ITCH book rebuild, one ticker or all (ob_itch_replay)
 apps/itch_directory.cpp           Symbol -> stock locate listing (ob_itch_directory)
+apps/replay_bench.cpp             In-memory ITCH replay benchmark (ob_replay_bench)
+include/orderbook/replay_timing.hpp  TimedSource, LatencyHistogram, ReplayTiming (--timing)
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
@@ -540,10 +562,12 @@ tests/symbol_directory_test.cpp   SymbolDirectory tests (conflicts, clear, per-d
 tests/stock_filter_test.cpp       End-to-end stock filtering (isolation, directory edge cases)
 tests/book_snapshot_test.cpp      Snapshot fields, CSV, trading date, snapshot timing
 tests/replay_scenarios_test.cpp   Synthetic ITCH sequences with hand-checked final books
+tests/replay_timing_test.cpp      Measurement tools; timing never changes a replay
 tests/itch_data_test.cpp          Real AAPL day from the Nasdaq file (skips without it)
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
 .github/workflows/ci.yml          Build + test, plain and sanitized
 docs/design.md                    Design decisions log (fill in as you go)
+docs/performance-plan.md          Stage 3 plan: sequence, methodology, acceptance criteria
 ```
 
 ## Design (baseline)

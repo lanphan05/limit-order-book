@@ -632,3 +632,59 @@ Write one entry per decision or optimization. Interviewers love this.
   `OrderBook` and `replay()` signatures unchanged; `--snapshot-csv` still accepted; the snapshot
   CSV layout changed in step 7 (documented); `StockFilter` gained `problem_count()`, which only
   affects implementations outside this repo (there are none).
+
+### 2026-12-17: Stage 3, step 0: replay measurement tooling (`--timing`, `ob_replay_bench`)
+- **Context:** Stage 3 needs before/after numbers for the ITCH replay path, split by phase.
+  Until now there was one wall-clock total (gunzip + decode + routing + book) and a synthetic
+  benchmark of the live matching path only. Plan: `docs/performance-plan.md`, step 0.
+- **Options considered:** a clock pair around every phase of every frame (exact, but 268.7 M
+  frames x 4 clock reads adds seconds and distorts the result); a sampling profiler only (no
+  per-message percentiles, platform specific); exact timing where it is cheap plus sampling
+  where it is not (chosen).
+- **Choice and why:**
+  1. `TimedSource` wraps the input `ByteSource` and times every `read()`. That is where gunzip
+     and file I/O happen, about 7,900 reads of 1 MiB per day, so the decompression time is
+     exact at negligible cost.
+  2. `replay()` takes an optional `ReplayTiming*`. Every Nth frame (default 64) it times
+     `decode()` and `StockFilter::on_message()` separately into fixed-size log-linear
+     histograms (`LatencyHistogram`: exact below 64 ns, 32 buckets per power of two above, so
+     about 3%; no allocation per sample). Routed messages are also kept per ITCH type.
+     Whole-run decode and book totals are estimated as (mean sample - mean clock overhead) x
+     frames; framing and the loop are the difference. Off by default: the default path gains
+     one predictable branch per frame.
+  3. The clock steps in 41 ns on this VM (as on Apple Silicon), so most decode samples read 0
+     or 41 ns. A single sample is meaningless at that scale, but the mean of many quantised
+     samples is still unbiased. That is why estimates subtract the *mean* back-to-back overhead
+     (about 23 ns here), not the median (41 ns). Percentiles are printed raw.
+  4. `ob_replay_bench` loads N frames into memory once (outside timing), then runs 1 warm-up
+     and R timed `replay()` calls through the production code path (`MemorySource` ->
+     `FrameReader` -> `decode` -> filter -> engine -> book), each with a fresh filter built
+     outside the timing. It refuses to report if any run's counts differ. With
+     `--sample-every K` it adds one separate timing run, so sampling never perturbs the
+     throughput runs. Modes: `--ticker`, `--all-symbols`, `--decode-only`.
+- **Verification:** 182 unit tests (172 + 10 new) pass in Release and with ASan/UBSan;
+  `benchmark_smoke` passes; the real-data test passes 7/7. On a 1.5 GB raw prefix, the AAPL
+  snapshot CSV, the all-symbols summary CSV and both text summaries are byte-identical to the
+  Stage 2 build (timing lines excluded). Default-path cost: AAPL replay of the prefix, 7
+  alternating runs each, median 1.789 s before vs 1.806 s after, inside the run-to-run noise.
+- **Result (Stage 3 baseline, before any optimisation):** device VM, Ubuntu 22.04 aarch64,
+  4 vCPU, 3.9 GB, GCC 11.4 `-O3 -DNDEBUG`, compiled by hand with the CMake flags (no CMake on
+  the VM). Primary-machine (M3 Pro) numbers still to be taken with the same commands.
+
+  | Run | Result |
+  | --- | --- |
+  | `ob_itch_replay <day>.gz --ticker AAPL --timing` | 50.3 s total: **decompression + file reads 40.4 s (80%, exact, 204 MB/s out)**, decode about 4.9 s (10%), routing + book about 2.2 s (4%), framing + loop + timers 2.8 s (6%). RSS 13.6 MB |
+  | `ob_replay_bench --decode-only --frames 20M --runs 5` | median **0.533 s** (0.532 to 0.541): 37.5 M frames/s, 26.6 ns/frame |
+  | `ob_replay_bench --ticker AAPL --frames 20M` | median **0.709 s** (0.701 to 1.494): 28.2 M frames/s; 131,410 AAPL messages applied |
+  | `ob_replay_bench --all-symbols --frames 20M` | median **8.79 s** (8.22 to 9.02): 2.27 M msgs/s, 440 ns/msg; 1,681,261 orders resting at the end; RSS 948 MB including the 646 MB buffer |
+  | All symbols, timing run (every 64th frame) | routing + book **93%** (7.85 of 8.42 s), decode 4.6%, input 0.5%. Applied message latency p50 251 ns, p90 927, p99 1,631, p99.9 4,863 (raw samples) |
+  | AAPL, same full-day timing run | applied message latency p50 211 ns, p99 1,471, p99.9 6,015 (23,957 samples); by type, p50: A 251, D 167, E 167, U 375 ns |
+
+  Reading it: a single ticker is bound by gunzip (80% of the day); once the input is in
+  memory, decode is about 27 ns/frame and AAPL's book is a small extra. All symbols are bound
+  by the books: about 400 ns per applied message, with a long tail, against 27 ns to decode it.
+  That matches the plan's order: step 1 (input) for single-ticker wall time, step 3 (book data
+  structures) for all symbols.
+- **Measurement limitations:** a shared VM (single runs vary up to 2x; medians of 5 were stable
+  to about 1% in decode-only mode and about 10% in all-symbols mode); clock step 41 ns; the
+  bench's RSS includes its input buffer; the full-day file is read from the host's folder.

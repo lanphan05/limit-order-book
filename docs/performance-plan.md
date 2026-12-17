@@ -1,8 +1,11 @@
 # Stage 3: performance plan
 
-Status: **plan only**. Nothing in this document has been implemented yet. Every optimisation
-below is a proposal to be measured before and after, and recorded in `docs/design.md` using its
-template (context, options, choice, result).
+Status: **step 0 done** (measurement tooling, see `docs/design.md`); steps 1 to 6 not started.
+Until Lan decides the open questions in section 7, the conservative defaults apply: no new
+libraries, no decompressed copy of the whole day, and full validation stays the default.
+
+Every optimisation below is a proposal to be measured before and after, and recorded in
+`docs/design.md` using its template (context, options, choice, result).
 
 ## 1. Starting point
 

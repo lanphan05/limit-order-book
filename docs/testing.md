@@ -33,6 +33,12 @@ Also covered: the decoder (`tests/itch_test.cpp`), error reporting and `--strict
 (`ReplayDriver.*`), statistics (`ReplayStatistics.*`), and the live matching engine
 (`tests/order_book_test.cpp`).
 
+Measurement tools (Stage 3, `tests/replay_timing_test.cpp`, 10 tests): `LatencyHistogram`
+buckets and percentiles (exact below 64 ns, within one 1/32-wide bucket above, never
+under-reporting), `TimedSource` passing bytes through unchanged, and `ReplayTimingHooks.*`:
+turning `--timing` on, even sampling every frame, leaves the replay report and the book
+identical, and the sample counts add up.
+
 ## 2. Synthetic integration tests (`tests/replay_scenarios_test.cpp`)
 
 Each test is a fixed ITCH message sequence with a final book worked out by hand. It runs

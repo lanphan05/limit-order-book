@@ -31,6 +31,7 @@
 namespace ob::itch {
 
 struct ReplayReport;
+struct ReplayTiming;  // replay_timing.hpp
 
 // A frame that could not be decoded (it is skipped).
 struct DecodeIssue {
@@ -67,6 +68,11 @@ struct ReplayOptions {
     // Called every `progress_every` frames (0 = never) with the report so far.
     std::uint64_t progress_every = 0;
     std::function<void(const ReplayReport&)> on_progress;
+
+    // Optional measurements (Stage 3): when set, replay() times every source read and samples
+    // decode and on_message every timing->sample_every frames. Off (null) by default; what the
+    // replay computes is the same either way.
+    ReplayTiming* timing = nullptr;
 };
 
 struct ReplayReport {
