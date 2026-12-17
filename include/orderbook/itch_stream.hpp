@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,32 @@ class GzipFileSource final : public ByteSource {
     gzFile_s* file_ = nullptr;
     std::string error_;
 };
+
+// An uncompressed file (e.g. 12302019.NASDAQ_ITCH50, after `gunzip -k`), read with plain
+// read() calls straight into the caller's buffer: no inflate and no extra copy. Read errors
+// are reported, never treated as the end of the data.
+class RawFileSource final : public ByteSource {
+  public:
+    explicit RawFileSource(const std::string& path);
+    ~RawFileSource() override;
+    RawFileSource(const RawFileSource&) = delete;
+    RawFileSource& operator=(const RawFileSource&) = delete;
+
+    bool is_open() const { return fd_ >= 0; }
+    std::ptrdiff_t read(std::uint8_t* dst, std::size_t n) override;
+    std::string error() const override { return error_; }
+
+  private:
+    int fd_ = -1;
+    std::string error_;
+};
+
+// Opens an ITCH file by content, not by name: a file that starts with the gzip magic bytes
+// (1f 8b) is read through GzipFileSource, anything else through RawFileSource. Returns
+// nullptr and sets `error` if the file cannot be opened. `kind`, if not null, receives
+// "gzip" or "raw".
+std::unique_ptr<ByteSource> open_itch_file(const std::string& path, std::string& error,
+                                           const char** kind = nullptr);
 
 enum class FrameStatus : std::uint8_t {
     Frame,             // `payload` holds one message

@@ -55,6 +55,7 @@ struct Args {
     std::uint64_t frames = 20'000'000;
     int runs = 5;
     std::uint64_t sample_every = 0;  // 0 = no timing run
+    bool validate_all = false;
 };
 
 // Accepts nothing: measures framing, decode and the replay loop alone.
@@ -89,7 +90,7 @@ struct RunResult {
 void usage(std::FILE* out, const char* argv0) {
     std::fprintf(out,
                  "usage: %s FILE[.gz] (--ticker SYMBOL | --all-symbols | --decode-only)\n"
-                 "          [--frames N] [--runs R] [--sample-every K]\n"
+                 "          [--frames N] [--runs R] [--sample-every K] [--validate-all]\n"
                  "  --frames N        frames loaded into memory (default 20000000; about 31 bytes\n"
                  "                    each on average, so 20M is roughly 0.65 GB)\n"
                  "  --runs R          timed runs after one warm-up (default 5)\n"
@@ -150,6 +151,8 @@ Args parse(int argc, char** argv) {
             a.frames = positive("--frames");
         } else if (arg == "--runs") {
             a.runs = static_cast<int>(std::min<std::uint64_t>(positive("--runs"), 1000));
+        } else if (arg == "--validate-all") {
+            a.validate_all = true;
         } else if (arg == "--sample-every") {
             a.sample_every = positive("--sample-every");
         } else {
@@ -165,8 +168,10 @@ Args parse(int argc, char** argv) {
 // end-of-session marker so that a replay of the buffer ends cleanly.
 std::vector<std::uint8_t> load(const std::string& path, std::uint64_t frames,
                                std::uint64_t& loaded) {
-    GzipFileSource source(path);
-    if (!source.is_open()) die(source.error().c_str());
+    std::string open_error;
+    const std::unique_ptr<ByteSource> input = open_itch_file(path, open_error);
+    if (!input) die(open_error.c_str());
+    ByteSource& source = *input;
     FrameReader reader(source);
     std::vector<std::uint8_t> buf;
     // About 32 bytes per frame on a real day; untouched reserved pages cost no memory.
@@ -194,6 +199,7 @@ RunResult run_once(const Args& a, const std::vector<std::uint8_t>& buf, ReplayTi
     MemorySource source(Bytes(buf.data(), buf.size()));
     ReplayOptions opt;
     opt.timing = timing;
+    opt.validate_all = a.validate_all;
     RunResult out;
     auto finish = [&](const ReplayReport& r, std::uint64_t resting) {
         out.print = {r.frames, r.decode_errors, r.applied_messages, r.replay_problems, resting};

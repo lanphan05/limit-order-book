@@ -85,8 +85,9 @@ std::uint64_t LatencyHistogram::percentile(double p) const {
 // ---------------------------------------------------------------------------------------------
 void ReplayTiming::clear_results() {
     total_ns = source_ns = source_bytes = source_reads = 0;
-    frames = decoded = routed = 0;
+    frames = decoded = routed = header_only = 0;
     decode = {};
+    skip = {};
     apply_routed = {};
     apply_other = {};
     apply_by_type.assign(256, LatencyHistogram{});
@@ -102,12 +103,16 @@ std::uint64_t net_total(const LatencyHistogram& h, double overhead, std::uint64_
 }  // namespace
 
 std::uint64_t ReplayTiming::estimated_decode_ns() const {
-    return net_total(decode, clock.mean_ns, frames);
+    return net_total(decode, clock.mean_ns, frames - header_only);
 }
 
 std::uint64_t ReplayTiming::estimated_apply_ns() const {
     return net_total(apply_routed, clock.mean_ns, routed) +
-           net_total(apply_other, clock.mean_ns, decoded - routed);
+           net_total(apply_other, clock.mean_ns, decoded - routed - header_only);
+}
+
+std::uint64_t ReplayTiming::estimated_skip_ns() const {
+    return net_total(skip, clock.mean_ns, header_only);
 }
 
 ClockOverhead measure_clock_overhead() {
@@ -168,7 +173,8 @@ void latency_line(std::FILE* out, const char* label, const LatencyHistogram& h) 
 void print_timing(std::FILE* out, const ReplayTiming& t) {
     const std::uint64_t dec = t.estimated_decode_ns();
     const std::uint64_t app = t.estimated_apply_ns();
-    const std::uint64_t accounted = t.source_ns + dec + app;
+    const std::uint64_t skp = t.estimated_skip_ns();
+    const std::uint64_t accounted = t.source_ns + dec + app + skp;
     const std::uint64_t rest = t.total_ns > accounted ? t.total_ns - accounted : 0;
     const std::uint64_t every = t.sample_every == 0 ? 1 : t.sample_every;
 
@@ -194,6 +200,11 @@ void print_timing(std::FILE* out, const ReplayTiming& t) {
                  share(dec, t.total_ns));
     std::fprintf(out, "  %-34s %10.3f s %5.1f%%\n", "routing + book (estimated)", seconds(app),
                  share(app, t.total_ns));
+    if (t.header_only != 0) {
+        std::fprintf(out, "  %-34s %10.3f s %5.1f%%  (%" PRIu64 " frames not decoded)\n",
+                     "header-only skips (estimated)", seconds(skp), share(skp, t.total_ns),
+                     t.header_only);
+    }
     std::fprintf(out, "  %-34s %10.3f s %5.1f%%\n", "framing, loop, timers (difference)",
                  seconds(rest), share(rest, t.total_ns));
 
@@ -203,6 +214,7 @@ void print_timing(std::FILE* out, const ReplayTiming& t) {
                  " ns, clock step %" PRIu64 " ns)\n",
                  t.clock.mean_ns, t.clock.median_ns, t.clock.step_ns);
     latency_line(out, "decode", t.decode);
+    if (t.skip.count() != 0) latency_line(out, "header-only skip", t.skip);
     latency_line(out, "applied to a book", t.apply_routed);
     latency_line(out, "not applied (filtered)", t.apply_other);
     if (t.apply_by_type.size() == 256) {

@@ -441,3 +441,79 @@ TEST(StockFilter, AllStocksFilterAlsoSeesSystemMessagesOnce) {
     EXPECT_EQ(all.feed().system_events().size(), 2u);
     EXPECT_EQ(all.unregistered_locate_messages(), 0u);  // locate 0 is never "unregistered"
 }
+
+// ---------------------------------------------------------------------------------------------
+// Header-first filtering (Stage 3): skipping other stocks' field decode changes no result.
+// ---------------------------------------------------------------------------------------------
+namespace {
+std::vector<std::uint8_t> two_stock_day(bool bad_other_side) {
+    std::vector<Msg> m;
+    m.push_back(system_event('O', 1));
+    m.push_back(stock_directory(14, "NVDA", 2));
+    m.push_back(add_order(14, 1, 'B', 100, "NVDA", 1'000'000, 3));  // before AAPL resolves: held
+    m.push_back(stock_directory(13, "AAPL", 4));
+    m.push_back(system_event('Q', 5));
+    for (std::uint64_t i = 0; i < 200; ++i) {
+        m.push_back(add_order(13, 1000 + i, i % 2 ? 'S' : 'B', 100, "AAPL",
+                              i % 2 ? 1'500'100u : 1'500'000u, 10 + i));
+        Msg other = add_order(14, 5000 + i, 'S', 100, "NVDA", 1'000'100, 10 + i);
+        if (bad_other_side && i == 50) other.bytes[19] = 'X';  // invalid Buy/Sell indicator
+        m.push_back(other);
+        if (i % 3 == 0) m.push_back(executed(13, 1000 + i, 10, 11 + i));
+        if (i % 4 == 0) m.push_back(del(14, 5000 + i, 11 + i));
+    }
+    m.push_back(system_event('M', 900));
+    m.push_back(add_order(14, 9999, 'B', 1, "NVDA", 1, 950));  // the last message: another stock
+    return frames(m);
+}
+
+ReplayReport run(const std::vector<std::uint8_t>& data, bool validate_all, SingleStockFilter& f) {
+    MemorySource src(Bytes(data.data(), data.size()), 7);
+    ReplayOptions opt;
+    opt.validate_all = validate_all;
+    return replay(src, f, opt);
+}
+}  // namespace
+
+TEST(HeaderFirst, SkippingOtherStocksChangesNoCountOrBook) {
+    const auto data = two_stock_day(false);
+    SingleStockFilter fast("AAPL"), full("AAPL");
+    const ReplayReport a = run(data, false, fast);
+    const ReplayReport b = run(data, true, full);
+    EXPECT_GT(a.header_only, 200u);  // NVDA's adds and deletes after AAPL resolved
+    EXPECT_EQ(b.header_only, 0u);
+    EXPECT_EQ(a.frames, b.frames);
+    EXPECT_EQ(a.decode_errors, 0u);
+    EXPECT_EQ(a.applied_messages, b.applied_messages);
+    EXPECT_EQ(fast.other_stock_messages(), full.other_stock_messages());
+    EXPECT_EQ(fast.market_wide_messages(), full.market_wide_messages());
+    EXPECT_EQ(fast.pending_discarded(), full.pending_discarded());
+    EXPECT_EQ(fast.last_timestamp_ns(), full.last_timestamp_ns());  // 950: a skipped message
+    EXPECT_EQ(fast.last_timestamp_ns(), 950u);
+    EXPECT_EQ(fast.book().order_count(), full.book().order_count());
+    EXPECT_EQ(fast.stats().book_modifications, full.stats().book_modifications);
+    EXPECT_EQ(fast.book().depth(ob::Side::Buy, 5).size(), full.book().depth(ob::Side::Buy, 5).size());
+}
+
+TEST(HeaderFirst, ABadFieldInAnotherStocksMessageIsOnlyCaughtWithValidateAll) {
+    const auto data = two_stock_day(true);
+    SingleStockFilter fast("AAPL"), full("AAPL");
+    const ReplayReport a = run(data, false, fast);
+    const ReplayReport b = run(data, true, full);
+    EXPECT_EQ(a.decode_errors, 0u);  // not decoded, so not checked (the documented trade-off)
+    EXPECT_EQ(b.decode_errors, 1u);  // Stage 2 behaviour
+    // Either way, AAPL's book is the same.
+    EXPECT_EQ(fast.book().order_count(), full.book().order_count());
+    EXPECT_EQ(fast.stats().book_modifications, full.stats().book_modifications);
+}
+
+TEST(HeaderFirst, AWrongLengthIsStillAnErrorWithoutValidateAll) {
+    auto m = std::vector<Msg>{system_event('O', 1), stock_directory(13, "AAPL", 2),
+                              add_order(14, 1, 'B', 1, "NVDA", 1, 3)};
+    m.back().bytes.push_back(0);  // one byte longer than the spec
+    const auto data = frames(m);
+    SingleStockFilter f("AAPL");
+    const ReplayReport r = run(data, false, f);
+    EXPECT_EQ(r.decode_errors, 1u);
+    EXPECT_EQ(r.header_only, 0u);
+}

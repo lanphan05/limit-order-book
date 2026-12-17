@@ -122,6 +122,24 @@ opt-in until it has been measured on more machines (see `docs/design.md`).
 Full AAPL day on the development VM, wall time: zlib 51.6 s; zlib-ng 34.1 to 35.2 s; zlib with
 `--reader-thread` 42.6 to 45.8 s; **zlib-ng with `--reader-thread` 25.8 to 28.1 s**.
 
+**Fastest: decompress once, replay the raw file.** Every tool accepts a plain `.itch` file
+(detected by content, not by name) and reads it with plain `read()` calls:
+
+```bash
+gunzip -k data/12302019.NASDAQ_ITCH50.gz            # 8.25 GB, once
+./build/ob_itch_replay data/12302019.NASDAQ_ITCH50 --ticker AAPL --date 2019-12-30 --reader-thread
+```
+
+The AAPL day from the raw file takes 6.5 to 7 s on the development VM (Stage 2: about 51 s).
+
+**Header-first filtering.** In `--ticker` mode, a message for another stock is skipped after
+reading its type, length, locate and timestamp, without decoding or checking its fields. Its
+length is still checked, and it still counts and still moves the snapshot clock, so every
+result is the same as before. The only difference: a bad field (say a side byte of `X`) in
+another stock's message is no longer reported as a decode error. `--validate-all` decodes and
+checks every frame, as Stage 2 did. With `--timing`, the report shows how many frames were
+skipped this way.
+
 ## Historical Market Data Replay
 
 The order book is rebuilt, one message at a time, from a real day of Nasdaq data: every order
@@ -533,14 +551,14 @@ to 64 B of hash index (both grow by doubling); before Stage 3 it was about 115 B
 To be done after correctness, and measured before and after, as in week 3:
 
 - ~~**Faster decompression.**~~ Done in Stage 3: zlib-ng (`OB_INFLATE`) and a reader thread
-  (`--reader-thread`). A pre-decompressed file is still an option, not adopted.
+  (`--reader-thread`), and raw `.itch` input (decompress once).
 - ~~**Flat level arrays** instead of `std::map`.~~ Done in Stage 3, step 3c: a sorted array
   per side, best price at the back (a price-indexed array does not fit ITCH's price range).
 - ~~**Intrusive order lists in a pool allocator** instead of `std::list` plus
   `std::unordered_map` nodes.~~ Done in Stage 3, step 3a/3b (see `docs/design.md`).
 - **Cached per-level and per-side totals**, making snapshots O(d).
-- **Decode only what is needed.** In single-ticker mode, skip other stocks' messages by
-  reading the locate from the header before a full decode.
+- ~~**Decode only what is needed.**~~ Done in Stage 3, step 2: header-first filtering
+  (`--validate-all` turns it off).
 - **Parallel all-symbols replay.** Shard by locate across worker threads, each owning its books,
   with one reader thread. This only helps after decompression stops being the bottleneck; see
   `docs/design.md`, step 4.8.

@@ -862,3 +862,51 @@ Write one entry per decision or optimization. Interviewers love this.
   inflate plus file reads; the next lever would be a pre-decompressed file (question 2 in the
   plan, still unanswered) or parallel inflate (not possible for a single gzip member without an
   index).
+
+### 2026-12-17: Stage 3, step 1c and step 2: raw `.itch` input and header-first filtering
+- **Context:** after step 1b, gunzip still sets the pace of a single-ticker day. Lan approved
+  keeping a decompressed copy of the day for benchmarks and skipping validation of messages
+  the replay does not use (2026-12-17, questions 2 and 3 of the plan).
+- **Raw input (1c):**
+  - Stage 2 could already read a raw file, because `gzread` passes non-gzip bytes through, but
+    it still copies them through zlib's buffers. `RawFileSource` reads with POSIX `read()`
+    (retrying on `EINTR`) and asks the kernel for sequential read-ahead (`posix_fadvise`).
+  - `open_itch_file()` picks the source from the first two bytes (`1f 8b` is gzip), so a file
+    is never misread because of its name. All four apps use it.
+- **Header-first filtering (2):**
+  - Before decoding, the replay reads the type byte, the locate (bytes 1-2) and the timestamp
+    (bytes 5-10). If the frame's length is the one its type requires, the filter gets a chance
+    to skip it through `StockFilter::try_skip()`.
+  - Only `SingleStockFilter` skips, and only once the ticker is resolved, and never locate 0
+    (market-wide messages), `S` (system events) or `R` (the directory). A skipped frame counts
+    as another stock's message and moves the snapshot clock, exactly as a decoded one did.
+  - A wrong length is still a decode error, because the length check comes first.
+  - The one change: a bad field inside another stock's message (a side byte of `X`, say) is
+    no longer a decode error. `--validate-all` (both apps) restores full decoding of every
+    frame. `--timing` reports the skips separately.
+- **Verification:** 200 unit tests pass (55 + 35 + 110), including 3 `RawFileSource` tests, 3
+  `HeaderFirst` tests and a timing test for `--validate-all`. On the first 48,058,456 frames
+  of the day (raw file, `--limit`), the AAPL snapshot CSV (`--snapshot-every 500
+  --check-every 1000`), the AAPL summary and the all-symbols summary CSV are byte-identical to
+  the Stage 2 build, timing lines excluded; with `--validate-all` too. The full-day AAPL
+  summary from the raw file equals the one from the `.gz`.
+- **Result (device VM, Release, wall time):**
+
+  | Run | Time |
+  | --- | --- |
+  | AAPL, first 48M frames, raw file: Stage 2 build | 10.83 s |
+  | same, now (header-first) | **1.27 s** |
+  | same, now with `--validate-all` | 2.25 s |
+  | All symbols, first 48M frames, raw file: Stage 2 build / now | 38.42 s / **12.26 s** |
+  | AAPL full day, `.gz`, zlib-ng: plain / `--reader-thread` | 28.91 s / 26.01 s |
+  | AAPL full day, `.gz`, zlib, `--reader-thread` | 44.21 s |
+  | AAPL full day, raw file, zlib-ng build: plain | 9.95 / 7.07 s |
+  | AAPL full day, raw file, `--reader-thread` | **6.49 / 6.72 s** |
+  | AAPL full day, raw file, `--validate-all` | 12.74 s |
+
+  `ob_replay_bench --ticker AAPL`, 20M frames in memory: 0.726 s with `--validate-all`
+  (36.3 ns/frame), **0.228 s** without (11.4 ns/frame), 3.2x.
+  The raw full day is now bound by reading 8.25 GB from disk (about 1.25 GB/s; the VM has
+  3.9 GB of RAM, so the file is never fully cached). Plan target 5 (under 15 s from a raw file,
+  at least 40% less than Stage 2 from the `.gz`) is met: 26.0 s vs 51.6 s from the `.gz`
+  (50% less), 6.5 s from the raw file.

@@ -13,8 +13,13 @@
 #define OB_GZ(fn) fn
 #endif
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 
 namespace ob::itch {
@@ -68,6 +73,64 @@ std::ptrdiff_t GzipFileSource::read(std::uint8_t* dst, std::size_t n) {
         return -1;
     }
     return 0;  // clean end of data
+}
+
+// ---------------------------------------------------------------------------------------------
+// RawFileSource
+// ---------------------------------------------------------------------------------------------
+RawFileSource::RawFileSource(const std::string& path) {
+    fd_ = ::open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) {
+        error_ = "cannot open " + path + ": " + std::strerror(errno);
+        return;
+    }
+#if defined(POSIX_FADV_SEQUENTIAL)
+    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);  // a hint: larger read-ahead
+#endif
+}
+
+RawFileSource::~RawFileSource() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+std::ptrdiff_t RawFileSource::read(std::uint8_t* dst, std::size_t n) {
+    if (fd_ < 0) return -1;
+    while (true) {
+        const ssize_t got = ::read(fd_, dst, std::min<std::size_t>(n, INT_MAX));
+        if (got >= 0) return static_cast<std::ptrdiff_t>(got);
+        if (errno == EINTR) continue;
+        error_ = std::string("read failed: ") + std::strerror(errno);
+        return -1;
+    }
+}
+
+std::unique_ptr<ByteSource> open_itch_file(const std::string& path, std::string& error,
+                                           const char** kind) {
+    unsigned char magic[2] = {0, 0};
+    std::size_t got = 0;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        got = std::fread(magic, 1, 2, f);
+        std::fclose(f);
+    } else {
+        error = "cannot open " + path + ": " + std::strerror(errno);
+        return nullptr;
+    }
+    const bool gzip = got == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+    if (kind != nullptr) *kind = gzip ? "gzip" : "raw";
+    if (gzip) {
+        auto src = std::make_unique<GzipFileSource>(path);
+        if (!src->is_open()) {
+            error = src->error();
+            return nullptr;
+        }
+        return src;
+    }
+    auto src = std::make_unique<RawFileSource>(path);
+    if (!src->is_open()) {
+        error = src->error();
+        return nullptr;
+    }
+    return src;
 }
 
 // ---------------------------------------------------------------------------------------------

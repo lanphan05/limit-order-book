@@ -103,7 +103,9 @@ struct ReplayTiming {
     std::uint64_t frames = 0;           // frames read (decode errors included)
     std::uint64_t decoded = 0;          // frames decoded successfully
     std::uint64_t routed = 0;           // on_message() returned true (applied to a book)
-    LatencyHistogram decode;            // decode(), every sampled frame
+    std::uint64_t header_only = 0;      // skipped after the header check (StockFilter::try_skip)
+    LatencyHistogram decode;            // decode(), every sampled frame that was decoded
+    LatencyHistogram skip;              // header check + try_skip, sampled frames skipped
     LatencyHistogram apply_routed;      // on_message() that applied the message to a book
     LatencyHistogram apply_other;       // on_message() that did not (other stock, market-wide)
     std::vector<LatencyHistogram> apply_by_type;  // routed only, indexed by ITCH type byte
@@ -115,6 +117,7 @@ struct ReplayTiming {
     // x number of such frames.
     std::uint64_t estimated_decode_ns() const;
     std::uint64_t estimated_apply_ns() const;
+    std::uint64_t estimated_skip_ns() const;
 };
 
 

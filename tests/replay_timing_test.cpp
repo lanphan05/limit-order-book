@@ -170,8 +170,27 @@ TEST(ReplayTimingHooks, SamplesEveryNthFrame) {
     ReplayOptions opt;
     opt.timing = &t;
     const ReplayReport r = replay(src, f, opt);
-    EXPECT_EQ(t.decode.count(), r.frames / 4);
-    EXPECT_EQ(t.apply_routed.count() + t.apply_other.count(), r.frames / 4);
+    // A sampled frame is either decoded (and then applied or filtered) or skipped after its
+    // header (another stock's message once AAPL is resolved).
+    EXPECT_GT(r.header_only, 0u);
+    EXPECT_EQ(t.header_only, r.header_only);
+    EXPECT_EQ(t.decode.count() + t.skip.count(), r.frames / 4);
+    EXPECT_EQ(t.apply_routed.count() + t.apply_other.count() + t.skip.count(), r.frames / 4);
+}
+
+TEST(ReplayTimingHooks, ValidateAllDecodesEveryFrame) {
+    const std::vector<std::uint8_t> data = sample_day();
+    MemorySource src(Bytes(data.data(), data.size()));
+    SingleStockFilter f("AAPL");
+    ReplayTiming t;
+    t.sample_every = 1;
+    ReplayOptions opt;
+    opt.timing = &t;
+    opt.validate_all = true;
+    const ReplayReport r = replay(src, f, opt);
+    EXPECT_EQ(r.header_only, 0u);
+    EXPECT_EQ(t.skip.count(), 0u);
+    EXPECT_EQ(t.decode.count(), r.frames);
 }
 
 TEST(ReplayTimingHooks, ResultsAreClearedBetweenRuns) {
@@ -184,7 +203,7 @@ TEST(ReplayTimingHooks, ResultsAreClearedBetweenRuns) {
         MemorySource src(Bytes(data.data(), data.size()));
         SingleStockFilter f("AAPL");
         const ReplayReport r = replay(src, f, opt);
-        EXPECT_EQ(t.decode.count(), r.frames) << run;
+        EXPECT_EQ(t.decode.count() + t.skip.count(), r.frames) << run;
         EXPECT_EQ(t.source_bytes, data.size()) << run;
     }
 }

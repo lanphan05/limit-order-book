@@ -73,6 +73,9 @@ void usage(std::FILE* out, const char* argv0) {
                  "                          routing + book), sampled per-message latency\n"
                  "                          percentiles and the peak memory\n"
                  "  --sample-every N        (--timing) time every Nth frame (default 64)\n"
+                 "  --validate-all          decode and validate every frame's fields, including\n"
+                 "                          other stocks' messages (default: their type and\n"
+                 "                          length are checked, their fields are not decoded)\n"
                  "  --reader-thread         decompress on a second thread, overlapping gunzip\n"
                  "                          with decoding and the books (same results)\n"
                  "  -h, --help              show this help\n"
@@ -848,6 +851,8 @@ std::optional<int> parse_args(int argc, char** argv, Cli& cli) {
             cli.levels = static_cast<std::size_t>(n);
         } else if (arg == "--summary-csv") {
             ok = text(cli.summary_path);
+        } else if (arg == "--validate-all") {
+            cli.opt.validate_all = true;
         } else if (arg == "--reader-thread") {
             cli.reader_thread = true;
         } else if (arg == "--timing") {
@@ -915,13 +920,16 @@ int main(int argc, char** argv) {
     Cli cli;
     if (const auto code = parse_args(argc, argv, cli)) return *code;
 
-    // Streams the file: zlib inflates it in chunks as the replay reads, so memory use does not
-    // depend on the file's size.
-    GzipFileSource source(cli.path);
-    if (!source.is_open()) {
-        std::fprintf(stderr, "error: %s\n", source.error().c_str());
+    // Streams the file, so memory use does not depend on its size. A .gz file is inflated in
+    // chunks as the replay reads; an already decompressed file (detected by its first bytes, not
+    // its name) is read directly.
+    std::string open_error;
+    const std::unique_ptr<ByteSource> input_file = open_itch_file(cli.path, open_error);
+    if (!input_file) {
+        std::fprintf(stderr, "error: %s\n", open_error.c_str());
         return 1;
     }
+    ByteSource& source = *input_file;
     // --reader-thread: gunzip runs on a second thread and hands over 1 MiB chunks; the bytes,
     // and so every result, are the same.
     std::optional<ThreadedSource> threaded;

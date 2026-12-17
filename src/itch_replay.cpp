@@ -145,6 +145,28 @@ ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& 
             countdown = sample_every;
             sampled = true;
         }
+        // Header-first filtering: type and length are checked for every frame; a frame the
+        // filter has no use for is counted from its header alone, without decoding its fields.
+        if (!options.validate_all && payload.size() >= 11) {
+            const char type = static_cast<char>(payload[0]);
+            const auto length = message_length(type);
+            if (length && *length == payload.size()) {
+                const auto locate = static_cast<std::uint16_t>((payload[1] << 8) | payload[2]);
+                std::uint64_t ts = 0;
+                for (std::size_t i = 5; i < 11; ++i) ts = (ts << 8) | payload[i];
+                const auto t0 = sampled ? Clock::now() : Clock::time_point{};
+                if (sink.try_skip(type, locate, ts)) {
+                    if (sampled) timing->skip.add(ns_between(t0, Clock::now()));
+                    ++r.header_only;
+                    if (next_time < times.size()) snapshot_until(ts);
+                    if (options.stop_if && options.stop_if()) {
+                        r.stopped_early = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         DecodeResult d;
         if (sampled) {
             const auto t0 = Clock::now();
@@ -215,6 +237,7 @@ ReplayReport replay(ByteSource& source, StockFilter& sink, const ReplayOptions& 
         timing->frames = r.frames;
         timing->decoded = r.frames - r.decode_errors;
         timing->routed = r.applied_messages;
+        timing->header_only = r.header_only;
     }
     return r;
 }

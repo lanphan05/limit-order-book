@@ -71,11 +71,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    GzipFileSource source(path);
-    if (!source.is_open()) {
-        std::fprintf(stderr, "error: %s\n", source.error().c_str());
+    // Reads .gz files through zlib and already decompressed files directly (by content).
+    std::string open_error;
+    const std::unique_ptr<ByteSource> input = open_itch_file(path, open_error);
+    if (!input) {
+        std::fprintf(stderr, "error: %s\n", open_error.c_str());
         return 1;
     }
+    ByteSource& source = *input;
 
     FrameReader reader(source);
     SymbolDirectory index;

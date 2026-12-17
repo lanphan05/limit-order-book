@@ -1,12 +1,12 @@
 # Stage 3: performance plan
 
 Status: done so far (details and numbers in `docs/design.md`): step 0 (measurement tooling),
-step 1a (reader thread, opt-in), step 1b (zlib-ng; libraries approved by Lan on 2026-12-17),
-part of step 2 (decode in place), step 3a/3b/3c (order pool, flat index, level arrays).
-Still waiting on Lan: 1c (needs a decompressed copy, question 2) and header-first filtering
-(question 3). Not started: 3d, 4, 5, 6.
-Until Lan decides the open questions in section 7, the conservative defaults apply: no new
-libraries, no decompressed copy of the whole day, and full validation stays the default.
+step 1a (reader thread, opt-in), step 1b (zlib-ng), step 1c (raw `.itch` input), step 2
+(decode in place, header-first filtering), step 3a/3b/3c (order pool, flat index, level
+arrays). Not started: 3d, 4, 5, 6.
+Lan answered the open questions in section 7 on 2026-12-17: new libraries are fine (zlib-ng),
+a decompressed copy of the day is fine for benchmarking, and messages the replay does not use
+are no longer field-validated by default (`--validate-all` restores the Stage 2 behaviour).
 
 Every optimisation below is a proposal to be measured before and after, and recorded in
 `docs/design.md` using its template (context, options, choice, result).
