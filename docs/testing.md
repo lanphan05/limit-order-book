@@ -124,7 +124,7 @@ device VM.
 ### Getting the data and running the test locally
 
 The data is never committed: `.gitignore` excludes `data/`, `*.gz` and `*.itch`. Download and
-verify the file as described in the README ("Download and verify"). It is
+verify the file as described in [itch-replay.md](itch-replay.md#download-and-verify-the-data). It is
 `data/12302019.NASDAQ_ITCH50.gz`, 3,524,013,057 bytes, from emi.nasdaq.com. Then run either:
 
 ```bash
