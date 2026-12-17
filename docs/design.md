@@ -728,3 +728,17 @@ Write one entry per decision or optimization. Interviewers love this.
   before making it the default for either mode.
 - **Next for decompression (needs Lan's decision):** a faster inflater (zlib-ng, ISA-L) would
   now cut the single-ticker wall time directly, since gunzip is the critical path.
+
+### 2026-12-17: Stage 3, step 2 (part): decode straight into the output message
+- **Context:** `decode()` filled a local struct, copied it into a local `Message`, then copied
+  that into `out`: two copies of up to ~64 bytes per frame, 268.7 M times a day.
+- **Choice:** each case now constructs its alternative in place with `out.emplace<T>()`.
+  Every error path resets `out` to `std::monostate`, as before (the decoder tests check it).
+- **Result:** `ob_replay_bench --decode-only --frames 10000000 --runs 7`, two alternating
+  pairs: median 0.274 / 0.257 s before, 0.256 / 0.251 s after, so about 2 to 5% (25.1 to
+  25.6 ns/frame). Small, and close to the noise.
+- **Why the rest of step 2 waits:** with `--reader-thread`, decode already overlaps gunzip, so
+  a faster decoder no longer shortens a single-ticker day; the input thread is the critical
+  path. Header-first filtering (and its `--validate-all` question) only pays off after a
+  faster inflater, which needs Lan's decision. Step 3 (the books, 93% of all-symbols time)
+  comes first.
