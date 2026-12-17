@@ -20,15 +20,22 @@ market data replay (stage 2), and performance (stage 3). The design log in
 
 ## Features
 
-| Area | What it does |
+| Piece | Status |
 | --- | --- |
-| Order book | Price-time priority. `add_limit`, `add_market`, `cancel`, `modify` (a quantity decrease keeps priority; a price change or quantity increase re-queues and may trade), `best_bid` / `best_ask`, `volume_at` |
-| Data structures | Sorted price-level arrays with the best price at the back, pooled intrusive FIFO queues per level, and a flat open-addressing order index. No per-message allocation once the book has grown |
-| ITCH 5.0 decoder | Streaming BinaryFILE reader for `.gz` and raw files, in fixed memory. Typed decoding of the add, execute, cancel, delete, replace, directory and system event messages |
-| Replay (`ob_itch_replay`) | Rebuilds one ticker's book or all of them, with depth snapshots at chosen times to CSV, per-symbol summaries, invariant checks, locked/crossed book counts by market phase, and a `--strict` mode |
-| Tools | `ob_itch_stats` (message counts), `ob_itch_directory` (symbol to stock locate), `ob_benchmark` (live matching benchmark), `ob_replay_bench` (in-memory replay benchmark), `ob_itch_synth` (synthetic ITCH generator) |
-| Performance | zlib-ng inflate (optional), a reader thread, raw-file input, header-first filtering, and latency percentiles by message type |
-| Testing and CI | GoogleTest unit tests, synthetic ITCH scenarios with hand-checked books, an opt-in full-day AAPL test, allocation guards, and GitHub Actions jobs for Debug, ASan/UBSan, TSan and a Release performance guard. clang-format config included |
+| CMake + GoogleTest + clang-format + GitHub Actions CI (Debug, ASan/UBSan, TSan) | ✅ |
+| `Order`, `Trade`, integer-tick prices | ✅ |
+| Book: sorted price-level arrays, pooled intrusive FIFO per level, flat hash index | ✅ |
+| `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
+| `modify`: a quantity decrease keeps priority; a price change or quantity increase re-queues and may trade | ✅ |
+| 200 passing tests (unit, synthetic ITCH scenarios) + an opt-in real-data AAPL test | ✅ |
+| Synthetic matching benchmark (`ob_benchmark`): throughput + p50/p99/p99.9 latency | ✅ |
+| Stage 1: ITCH 5.0 streaming decoder (`.gz` or raw) + message counter (`ob_itch_stats`) | ✅ |
+| Stage 2: rebuild one symbol's book, or all of them, from ITCH (`ob_itch_replay`), with snapshots to CSV | ✅ |
+| Stage 3: zlib-ng, reader thread, raw-file input, header-first filtering ([numbers](#performance-stage-3)) | ✅ |
+| Stage 3: in-memory replay benchmark (`ob_replay_bench`), latency by message type | ✅ |
+| Stage 3: no per-message heap allocation, checked by allocation guards in ctest | ✅ |
+| Stage 3: CI performance guard on a synthetic ITCH day (`ob_itch_synth`) | ✅ |
+| Parallel all-symbols replay (one thread per group of stocks) | ⬜ planned |
 
 ## Build and run
 
