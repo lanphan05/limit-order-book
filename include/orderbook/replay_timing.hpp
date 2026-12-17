@@ -89,10 +89,15 @@ ClockOverhead measure_clock_overhead();
 // an unbiased estimate of the true mean.
 struct ReplayTiming {
     std::uint64_t sample_every = 64;  // input; 0 is treated as 1 (every frame)
+    // Input: the source is a ThreadedSource, so time inside read() is time spent waiting for the
+    // input thread, not gunzip itself. Only changes the report's wording.
+    bool input_threaded = false;
+    std::uint64_t input_thread_ns = 0;  // input: the input thread's own read time, if known
 
     // Results.
     std::uint64_t total_ns = 0;     // replay() from start to end, steady_clock
-    std::uint64_t source_ns = 0;    // exact: time inside ByteSource::read (gunzip + file I/O)
+    std::uint64_t source_ns = 0;    // exact: time inside ByteSource::read (gunzip + file I/O,
+                                    // or waiting for the input thread)
     std::uint64_t source_bytes = 0;
     std::uint64_t source_reads = 0;
     std::uint64_t frames = 0;           // frames read (decode errors included)

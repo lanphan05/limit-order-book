@@ -688,3 +688,43 @@ Write one entry per decision or optimization. Interviewers love this.
 - **Measurement limitations:** a shared VM (single runs vary up to 2x; medians of 5 were stable
   to about 1% in decode-only mode and about 10% in all-symbols mode); clock step 41 ns; the
   bench's RSS includes its input buffer; the full-day file is read from the host's folder.
+
+### 2026-12-17: Stage 3, step 1a: gunzip on a reader thread (`--reader-thread`)
+- **Context:** step 0 showed a single-ticker day spends about 80% of its time inside zlib
+  (`ob_itch_replay --timing`: 40.4 of 50.3 s), with decode, routing and the book doing the
+  other 10 s on the same thread. Faster inflate libraries are on hold (no new dependencies
+  until Lan decides), so the first lever is overlap.
+- **Options considered:** a lock-free single-producer single-consumer ring (no locks, but
+  more code to get right, and the handoff happens only ~7,900 times a day, so a lock costs
+  nothing measurable); a mutex + two condition variables over a ring of 1 MiB chunks (chosen);
+  reading on the replay thread with read-ahead hints (does not move the CPU work of inflate).
+- **Choice and why:** `ThreadedSource` wraps any `ByteSource`. The background thread is the
+  only one to touch the inner source; it fills free chunks and publishes them under the lock.
+  The consumer copies out of the chunk at the head and returns it when empty. Errors keep
+  `GzipFileSource`'s contract: bytes before the error first, then -1 with the same message.
+  The destructor stops and joins. Opt-in through `--reader-thread`, because the all-symbols
+  results below were not conclusive.
+- **Verification:** 6 new tests (188 unit tests); all pass in Release, ASan/UBSan and
+  ThreadSanitizer (the 6 threaded tests run 3 times under TSan, clean). CI gains a TSan job.
+  The AAPL snapshot CSV and summary on the 1.5 GB prefix, and the all-symbols summary on the
+  first 50 M frames of the day, are identical with and without the thread.
+- **Result (device VM, GCC 11.4 -O3, full day, `--ticker AAPL`, wall time):**
+
+  | Pair | without | with `--reader-thread` |
+  | --- | --- | --- |
+  | 1 | 53.24 s | 44.72 s |
+  | 2 | 58.75 s | 44.86 s |
+  | 3 | 57.07 s | 42.83 s |
+
+  Median 57.1 s -> 44.7 s, **about 22% less wall time**, at the same total CPU (46 to 49 s of
+  user time either way). It is now bound by the input thread alone: with `--timing`, the
+  replay thread waits 39 of 51 s for input. Note that the same unthreaded command took 50 s
+  earlier the same day: this VM drifts by 10 to 15% over hours, which is why only
+  back-to-back pairs are compared here.
+
+  All symbols, first 50 M frames (book-bound, gunzip about 8 s): 36.8 -> 39.8 s, 39.5 -> 43.7 s,
+  and 45.3 -> 30.9 s in a `--timing` pair. Mixed: the book thread's own time varied from 30 to
+  35 s between identical runs, more than the 8 s that overlap could save. Measure on the M3 Pro
+  before making it the default for either mode.
+- **Next for decompression (needs Lan's decision):** a faster inflater (zlib-ng, ISA-L) would
+  now cut the single-ticker wall time directly, since gunzip is the critical path.

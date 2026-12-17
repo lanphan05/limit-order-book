@@ -39,6 +39,12 @@ under-reporting), `TimedSource` passing bytes through unchanged, and `ReplayTimi
 turning `--timing` on, even sampling every frame, leaves the replay report and the book
 identical, and the sample counts add up.
 
+Reader thread (Stage 3, `tests/threaded_source_test.cpp`, 6 tests): `ThreadedSource` delivers
+exactly the inner source's bytes for every combination of inner read size, chunk size and
+ring size tried (down to 1-byte chunks); bytes read before an error arrive first, then the
+error with the inner message; destroying it mid-stream does not hang; and a replay through it
+equals a direct replay. CI runs the suite under ThreadSanitizer (`-DOB_TSAN=ON`).
+
 ## 2. Synthetic integration tests (`tests/replay_scenarios_test.cpp`)
 
 Each test is a fixed ITCH message sequence with a final book worked out by hand. It runs

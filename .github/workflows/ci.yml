@@ -6,10 +6,14 @@ jobs:
     strategy:
       matrix:
         sanitize: [OFF, ON]
+        tsan: [OFF]
+        include:
+          - sanitize: OFF
+            tsan: ON  # the --reader-thread input thread
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=${{ matrix.sanitize }}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=${{ matrix.sanitize }} -DOB_TSAN=${{ matrix.tsan }}
       - name: Build
         run: cmake --build build
       - name: Test

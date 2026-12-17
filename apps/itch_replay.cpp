@@ -36,6 +36,7 @@
 #include "orderbook/book_snapshot.hpp"
 #include "orderbook/itch_stream.hpp"
 #include "orderbook/replay_timing.hpp"
+#include "orderbook/threaded_source.hpp"
 
 namespace {
 
@@ -72,6 +73,8 @@ void usage(std::FILE* out, const char* argv0) {
                  "                          routing + book), sampled per-message latency\n"
                  "                          percentiles and the peak memory\n"
                  "  --sample-every N        (--timing) time every Nth frame (default 64)\n"
+                 "  --reader-thread         decompress on a second thread, overlapping gunzip\n"
+                 "                          with decoding and the books (same results)\n"
                  "  -h, --help              show this help\n"
                  "\n"
                  "Exit code: 0 clean; 1 usage or file error; 2 replay errors or feed ended\n"
@@ -113,6 +116,7 @@ struct Cli {
     std::string trading_date;                   // YYYY-MM-DD from --date or the file name
     std::string summary_path;                   // --all-symbols CSV
     bool timing = false;                        // --timing
+    bool reader_thread = false;                 // --reader-thread
     std::uint64_t sample_every = 64;            // --sample-every
     ReplayOptions opt;
 };
@@ -347,7 +351,7 @@ int report_unresolved(const std::string& ticker, const SingleStockFilter& replay
 // ------------------------------------------------------------------------------------------
 // --ticker
 // ------------------------------------------------------------------------------------------
-int run_single(const Cli& cli, ByteSource& source) {
+int run_single(const Cli& cli, ByteSource& source, const ThreadedSource* threaded) {
     const std::string& ticker = *cli.ticker;
     const std::string& path = cli.path;
     const std::size_t levels = cli.levels;
@@ -356,6 +360,7 @@ int run_single(const Cli& cli, ByteSource& source) {
     wire_reporting(cli, opt, log);
     ReplayTiming timing;
     timing.sample_every = cli.sample_every;
+    timing.input_threaded = threaded != nullptr;
     if (cli.timing) opt.timing = &timing;
 
     // The ticker is stored as given (normalised) and resolved to its stock locate when its
@@ -532,7 +537,10 @@ int run_single(const Cli& cli, ByteSource& source) {
     print_levels(book.depth(ob::Side::Buy, levels), book.depth(ob::Side::Sell, levels));
     print_performance(secs, rep, (ticker + " messages").c_str(), ticker_messages,
                       s.book_modifications);
-    if (cli.timing) print_timing(stdout, timing);
+    if (cli.timing) {
+        if (threaded != nullptr) timing.input_thread_ns = threaded->producer_ns();
+        print_timing(stdout, timing);
+    }
     log.finish();
 
     if (print_strict_stop(rep)) return 2;
@@ -547,7 +555,7 @@ int run_single(const Cli& cli, ByteSource& source) {
 // ------------------------------------------------------------------------------------------
 // --all-symbols
 // ------------------------------------------------------------------------------------------
-int run_all(const Cli& cli, ByteSource& source) {
+int run_all(const Cli& cli, ByteSource& source, const ThreadedSource* threaded) {
     const std::string& path = cli.path;
     const std::string& summary_path = cli.summary_path;
     const std::size_t top = cli.top;
@@ -556,6 +564,7 @@ int run_all(const Cli& cli, ByteSource& source) {
     wire_reporting(cli, opt, log);
     ReplayTiming timing;
     timing.sample_every = cli.sample_every;
+    timing.input_threaded = threaded != nullptr;
     if (cli.timing) opt.timing = &timing;
     AllStocksFilter multi;
     multi.problem_listener = [&log](const BookProblem& p) { log.problem(p); };
@@ -706,7 +715,10 @@ int run_all(const Cli& cli, ByteSource& source) {
     }
 
     print_performance(secs, rep, "stock messages", stock_messages, sum.book_modifications);
-    if (cli.timing) print_timing(stdout, timing);
+    if (cli.timing) {
+        if (threaded != nullptr) timing.input_thread_ns = threaded->producer_ns();
+        print_timing(stdout, timing);
+    }
     log.finish();
     if (print_strict_stop(rep)) return 2;
     const bool clean = rep.decode_errors == 0 && books_with_problems == 0 &&
@@ -836,6 +848,8 @@ std::optional<int> parse_args(int argc, char** argv, Cli& cli) {
             cli.levels = static_cast<std::size_t>(n);
         } else if (arg == "--summary-csv") {
             ok = text(cli.summary_path);
+        } else if (arg == "--reader-thread") {
+            cli.reader_thread = true;
         } else if (arg == "--timing") {
             cli.timing = true;
         } else if (arg == "--sample-every") {
@@ -908,5 +922,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: %s\n", source.error().c_str());
         return 1;
     }
-    return cli.all_symbols ? run_all(cli, source) : run_single(cli, source);
+    // --reader-thread: gunzip runs on a second thread and hands over 1 MiB chunks; the bytes,
+    // and so every result, are the same.
+    std::optional<ThreadedSource> threaded;
+    if (cli.reader_thread) threaded.emplace(source);
+    ByteSource& input = threaded ? static_cast<ByteSource&>(*threaded) : source;
+    const ThreadedSource* t = threaded ? &*threaded : nullptr;
+    return cli.all_symbols ? run_all(cli, input, t) : run_single(cli, input, t);
 }

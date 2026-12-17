@@ -46,6 +46,10 @@ ctest --test-dir build --output-on-failure   # run tests
 # Debug build with AddressSanitizer + UBSan
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=ON
 cmake --build build-asan -j && ctest --test-dir build-asan
+
+# ThreadSanitizer (the --reader-thread input thread)
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DOB_TSAN=ON
+cmake --build build-tsan -j && ctest --test-dir build-tsan
 ```
 
 Tests: unit tests, synthetic ITCH integration scenarios with known final books, and an opt-in
@@ -104,6 +108,11 @@ Two tools measure the ITCH replay path itself. The plan they serve is in
 `decode()` and the filter + book call on every Nth frame. Decode and book totals are estimates
 from those samples; the rest is the difference. Without `--timing` the output is unchanged.
 `ob_replay_bench` checks that every run produced the same counts before it reports a time.
+
+`--reader-thread` (either mode) runs gunzip on a second thread that hands 1 MiB chunks to the
+replay, so decompression overlaps decoding and the books. The bytes, and so every result, are
+the same; on the development VM the AAPL day went from 53 to 58 s down to 43 to 45 s. It is
+opt-in until it has been measured on more machines (see `docs/design.md`).
 
 ## Historical Market Data Replay
 
@@ -555,6 +564,7 @@ apps/itch_replay.cpp              ITCH book rebuild, one ticker or all (ob_itch_
 apps/itch_directory.cpp           Symbol -> stock locate listing (ob_itch_directory)
 apps/replay_bench.cpp             In-memory ITCH replay benchmark (ob_replay_bench)
 include/orderbook/replay_timing.hpp  TimedSource, LatencyHistogram, ReplayTiming (--timing)
+include/orderbook/threaded_source.hpp  ThreadedSource: gunzip on a second thread (--reader-thread)
 tests/order_book_test.cpp         GoogleTest suite (incl. disabled modify tests)
 tests/itch_test.cpp               Decoder tests on hand-built binary fixtures
 tests/itch_replay_test.cpp        Replay tests (message -> book mapping, priority, problems)
@@ -563,9 +573,10 @@ tests/stock_filter_test.cpp       End-to-end stock filtering (isolation, directo
 tests/book_snapshot_test.cpp      Snapshot fields, CSV, trading date, snapshot timing
 tests/replay_scenarios_test.cpp   Synthetic ITCH sequences with hand-checked final books
 tests/replay_timing_test.cpp      Measurement tools; timing never changes a replay
+tests/threaded_source_test.cpp    Reader thread: same bytes, errors and replay as without it
 tests/itch_data_test.cpp          Real AAPL day from the Nasdaq file (skips without it)
 tests/itch_fixtures.hpp           Shared ITCH binary fixture builders
-.github/workflows/ci.yml          Build + test, plain and sanitized
+.github/workflows/ci.yml          Build + test: plain, ASan/UBSan, ThreadSanitizer
 docs/design.md                    Design decisions log (fill in as you go)
 docs/performance-plan.md          Stage 3 plan: sequence, methodology, acceptance criteria
 ```

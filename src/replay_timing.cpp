@@ -179,10 +179,16 @@ void print_timing(std::FILE* out, const ReplayTiming& t) {
                  every);
     std::fprintf(out, "  %-34s %10.3f s\n", "total", seconds(t.total_ns));
     std::fprintf(out, "  %-34s %10.3f s %5.1f%%  (%" PRIu64 " bytes in %" PRIu64 " reads, %.0f MB/s)\n",
-                 "decompression + file reads (exact)", seconds(t.source_ns),
+                 t.input_threaded ? "waiting for input thread (exact)"
+                                  : "decompression + file reads (exact)",
+                 seconds(t.source_ns),
                  share(t.source_ns, t.total_ns), t.source_bytes, t.source_reads,
                  t.source_ns == 0 ? 0.0 : static_cast<double>(t.source_bytes) * 1e3 /
                                               static_cast<double>(t.source_ns));
+    if (t.input_threaded) {
+        std::fprintf(out, "  %-34s %10.3f s         (on its own thread, overlapped)\n",
+                     "input thread: gunzip + file reads", seconds(t.input_thread_ns));
+    }
     std::fprintf(out, "  %-34s %10.3f s %5.1f%%\n", "decode (estimated)", seconds(dec),
                  share(dec, t.total_ns));
     std::fprintf(out, "  %-34s %10.3f s %5.1f%%\n", "routing + book (estimated)", seconds(app),

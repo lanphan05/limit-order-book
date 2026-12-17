@@ -12,11 +12,16 @@ endif()
 
 option(OB_BUILD_TESTS "Build unit tests" ON)
 option(OB_SANITIZE "Build with AddressSanitizer + UBSan" OFF)
+option(OB_TSAN "Build with ThreadSanitizer (not together with OB_SANITIZE)" OFF)
 
 add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 if(OB_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
+endif()
+if(OB_TSAN)
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
 endif()
 
 # Core library: everything except main() lives here so tests and apps share it.
@@ -25,10 +30,11 @@ target_include_directories(orderbook PUBLIC include)
 
 # ITCH 5.0 decoder + streaming reader. zlib decompresses the .gz file incrementally.
 find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
 add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp src/symbol_directory.cpp
-            src/replay_timing.cpp)
+            src/replay_timing.cpp src/threaded_source.cpp)
 target_include_directories(itch PUBLIC include)
-target_link_libraries(itch PUBLIC ZLIB::ZLIB)
+target_link_libraries(itch PUBLIC ZLIB::ZLIB Threads::Threads)
 
 # Stage 2 pipeline: Stock Filter + Replay Engine (the ITCH -> OrderBook adapter) + driver.
 # Layering: orderbook (core) depends on nothing; itch (reader, parser, symbol directory) does
@@ -83,7 +89,7 @@ if(OB_BUILD_TESTS)
   add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp
                                  tests/stock_filter_test.cpp
                                  tests/book_snapshot_test.cpp tests/replay_scenarios_test.cpp
-                                 tests/replay_timing_test.cpp)
+                                 tests/replay_timing_test.cpp tests/threaded_source_test.cpp)
   target_link_libraries(itch_replay_tests PRIVATE itch_replay GTest::gtest_main)
   gtest_discover_tests(itch_replay_tests)
 
