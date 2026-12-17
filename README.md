@@ -25,7 +25,7 @@ system-design question in those interviews.
 | Book: sorted level arrays, pooled intrusive FIFO per level, flat hash index (Stage 3; was `std::map` + `std::list` + `unordered_map`) | ✅ |
 | `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
 | 200 passing tests (unit, synthetic ITCH scenarios), allocation guards, an opt-in real-data AAPL test | ✅ |
-| `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
+| `modify` | |
 | Synthetic benchmark (`ob_benchmark`): throughput + p50/p99 latency | ✅ |
 | ITCH 5.0 streaming decoder + message counter (`ob_itch_stats`), stage 1 | ✅ |
 | Rebuild one symbol's book from ITCH (`ob_itch_replay`), stage 2 | ✅ |
