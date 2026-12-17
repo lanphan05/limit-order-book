@@ -177,7 +177,8 @@ void print_timing(std::FILE* out, const ReplayTiming& t) {
                  "\ndecode and routing + book are estimated from every %" PRIu64
                  "th frame, net of the mean\nclock overhead; the rest is the difference)\n",
                  every);
-    std::fprintf(out, "  %-34s %10.3f s\n", "total", seconds(t.total_ns));
+    std::fprintf(out, "  %-34s %10.3f s  (inflate: %s)\n", "total", seconds(t.total_ns),
+                 inflate_library());
     std::fprintf(out, "  %-34s %10.3f s %5.1f%%  (%" PRIu64 " bytes in %" PRIu64 " reads, %.0f MB/s)\n",
                  t.input_threaded ? "waiting for input thread (exact)"
                                   : "decompression + file reads (exact)",

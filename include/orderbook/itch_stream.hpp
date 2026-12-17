@@ -46,7 +46,10 @@ class MemorySource final : public ByteSource {
     std::size_t max_chunk_;
 };
 
-// A gzip-compressed file, decompressed incrementally with zlib. (zlib also reads a file that is
+// The inflate library this build uses, e.g. "zlib 1.2.11" or "zlib-ng 2.3.3" (CMake OB_INFLATE).
+const char* inflate_library();
+
+// A gzip-compressed file, decompressed incrementally with zlib (or zlib-ng, see OB_INFLATE). (zlib also reads a file that is
 // not compressed as-is, so an already-decompressed .itch file works too.)
 // A corrupt or cut-off gzip stream is reported as an error, not as a clean end of data.
 class GzipFileSource final : public ByteSource {

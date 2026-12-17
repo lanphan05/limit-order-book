@@ -1,12 +1,31 @@
 #include "orderbook/itch_stream.hpp"
 
+// Inflate library, chosen at build time (CMake OB_INFLATE). zlib-ng's native API is zlib's with
+// a zng_ prefix and the same gzip-file semantics (including the error codes used below).
+#if defined(OB_USE_ZLIB_NG)
+#ifndef WITH_GZFILEOP
+#define WITH_GZFILEOP  // the installed header guards the gz* file functions with it
+#endif
+#include <zlib-ng.h>
+#define OB_GZ(fn) zng_##fn
+#else
 #include <zlib.h>
+#define OB_GZ(fn) fn
+#endif
 
 #include <algorithm>
 #include <climits>
 #include <cstring>
 
 namespace ob::itch {
+
+const char* inflate_library() {
+#if defined(OB_USE_ZLIB_NG)
+    return "zlib-ng " ZLIBNG_VERSION;
+#else
+    return "zlib " ZLIB_VERSION;
+#endif
+}
 
 // ---------------------------------------------------------------------------------------------
 // MemorySource
@@ -22,26 +41,26 @@ std::ptrdiff_t MemorySource::read(std::uint8_t* dst, std::size_t n) {
 // GzipFileSource
 // ---------------------------------------------------------------------------------------------
 GzipFileSource::GzipFileSource(const std::string& path) {
-    file_ = gzopen(path.c_str(), "rb");
+    file_ = OB_GZ(gzopen)(path.c_str(), "rb");
     if (file_ == nullptr) {
         error_ = "cannot open " + path;
         return;
     }
-    gzbuffer(file_, 1u << 20);  // zlib's own input buffer: fewer, larger file reads
+    OB_GZ(gzbuffer)(file_, 1u << 20);  // zlib's own input buffer: fewer, larger file reads
 }
 
 GzipFileSource::~GzipFileSource() {
-    if (file_ != nullptr) gzclose(file_);
+    if (file_ != nullptr) OB_GZ(gzclose)(file_);
 }
 
 std::ptrdiff_t GzipFileSource::read(std::uint8_t* dst, std::size_t n) {
     if (file_ == nullptr) return -1;
     // gzread takes an unsigned length and returns an int, so cap one call at INT_MAX bytes.
     const auto len = static_cast<unsigned>(std::min<std::size_t>(n, INT_MAX));
-    const int got = gzread(file_, dst, len);
+    const int got = OB_GZ(gzread)(file_, dst, len);
     if (got > 0) return got;  // hand over what was decoded; a pending error shows on the next call
     int err = Z_OK;
-    const char* msg = gzerror(file_, &err);
+    const char* msg = OB_GZ(gzerror)(file_, &err);
     if (got < 0 || err != Z_OK) {
         // Z_BUF_ERROR here means the compressed stream ended in the middle ("unexpected end of
         // file"): the .gz itself is truncated. Report it instead of pretending the data ended.

@@ -828,3 +828,37 @@ Write one entry per decision or optimization. Interviewers love this.
   So **16 to 29% less time** for all symbols (and about 40% less than the 8.88 s Stage 2
   number from the same command earlier in the day), with live matching unchanged. Memory is
   unchanged within noise (918 vs 924 MB including the 646 MB input buffer).
+
+### 2026-12-17: Stage 3, step 1b: zlib-ng as the inflate library (`OB_INFLATE`)
+- **Context:** after step 1a a single-ticker day is bound by gunzip on the input thread. Lan
+  approved new libraries on 2026-12-17.
+- **Options considered:** zlib-ng (zlib-compatible streaming API, SIMD inflate for arm64 and
+  x86, packaged by Homebrew); Intel ISA-L `igzip` (often faster on x86, needs nasm and autotools
+  to build, a different API); libdeflate (whole-buffer only: the day is one 8.25 GB gzip
+  member, so it cannot stream it). zlib-ng chosen.
+- **Choice and why:**
+  - zlib-ng's native API (`zng_gzopen`, `zng_gzread`, ...) behind a one-line macro in
+    `src/itch_stream.cpp`. The native API, rather than its zlib-compat build, means it installs
+    next to the system zlib without symbol clashes; zlib stays linked for the decoder tests,
+    which write `.gz` fixtures.
+  - CMake `OB_INFLATE`: `auto` (default: zlib-ng if `zlib-ng.h` and `libz-ng` are found, else
+    zlib), `zlib`, or `zlib-ng` (fails if missing). CI keeps working without zlib-ng.
+  - `inflate_library()` reports the library and version; `--timing` and `ob_replay_bench`
+    print it, so a number can always be tied to the build.
+- **Verification:** with zlib-ng (2.3.3, built from source with its `configure`, `-O2`, NEON
+  and ARMv8 CRC enabled), all 193 unit tests pass, including the truncated and corrupt `.gz`
+  tests, which must report the same statuses; the real-data test passes 7/7 (37.7 s); the AAPL
+  summary of the full day is identical to the zlib build's, timing lines excluded.
+- **Result (device VM, full day, `--ticker AAPL`, wall time):**
+
+  | Build | plain | `--reader-thread` |
+  | --- | --- | --- |
+  | zlib 1.2.11 | 51.58 s | 45.83 / 42.62 s |
+  | zlib-ng 2.3.3 | 35.19 / 34.14 s | **28.08 / 25.84 s** |
+
+  Raw inflate alone (throwaway probe, whole file, 1 MiB reads): zlib 42.1 s (196 MB/s out),
+  zlib-ng 30.9 s (267 MB/s), **27% less**. Against the Stage 2 behaviour (zlib, no thread),
+  the AAPL day is now about **half the time**. The remaining wall time is the input thread's
+  inflate plus file reads; the next lever would be a pre-decompressed file (question 2 in the
+  plan, still unanswered) or parallel inflate (not possible for a single gzip member without an
+  index).

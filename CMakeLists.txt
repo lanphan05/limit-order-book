@@ -28,13 +28,41 @@ endif()
 add_library(orderbook src/order_book.cpp)
 target_include_directories(orderbook PUBLIC include)
 
-# ITCH 5.0 decoder + streaming reader. zlib decompresses the .gz file incrementally.
-find_package(ZLIB REQUIRED)
+# ITCH 5.0 decoder + streaming reader. The .gz file is inflated incrementally.
+# Inflate library for .gz input. OB_INFLATE=auto uses zlib-ng (about 27% faster gunzip on the
+# 2019-12-30 file, see docs/design.md) when it is installed, else zlib; zlib-ng and zlib force
+# one. zlib-ng is used through its native zng_ API, so both can be installed side by side.
+set(OB_INFLATE "auto" CACHE STRING "Inflate library: auto, zlib or zlib-ng")
+set_property(CACHE OB_INFLATE PROPERTY STRINGS auto zlib zlib-ng)
+set(OB_INFLATE_USE_ZLIB_NG OFF)
+if(NOT OB_INFLATE STREQUAL "zlib")
+  find_path(ZLIBNG_INCLUDE_DIR zlib-ng.h)
+  find_library(ZLIBNG_LIBRARY NAMES z-ng zlib-ng)
+  if(ZLIBNG_INCLUDE_DIR AND ZLIBNG_LIBRARY)
+    set(OB_INFLATE_USE_ZLIB_NG ON)
+  elseif(OB_INFLATE STREQUAL "zlib-ng")
+    message(FATAL_ERROR "OB_INFLATE=zlib-ng but zlib-ng.h / libz-ng were not found "
+                        "(brew install zlib-ng, or set CMAKE_PREFIX_PATH)")
+  endif()
+endif()
+find_package(ZLIB REQUIRED)  # always: the decoder tests write .gz fixtures with zlib
+if(OB_INFLATE_USE_ZLIB_NG)
+  message(STATUS "orderbook: inflate library zlib-ng (${ZLIBNG_LIBRARY})")
+else()
+  message(STATUS "orderbook: inflate library zlib")
+endif()
 find_package(Threads REQUIRED)
 add_library(itch src/itch.cpp src/itch_stream.cpp src/itch_stats.cpp src/symbol_directory.cpp
             src/replay_timing.cpp src/threaded_source.cpp)
 target_include_directories(itch PUBLIC include)
-target_link_libraries(itch PUBLIC ZLIB::ZLIB Threads::Threads)
+target_link_libraries(itch PUBLIC Threads::Threads)
+if(OB_INFLATE_USE_ZLIB_NG)
+  target_include_directories(itch PRIVATE ${ZLIBNG_INCLUDE_DIR})
+  target_compile_definitions(itch PRIVATE OB_USE_ZLIB_NG WITH_GZFILEOP)
+  target_link_libraries(itch PUBLIC ${ZLIBNG_LIBRARY})
+else()
+  target_link_libraries(itch PUBLIC ZLIB::ZLIB)
+endif()
 
 # Stage 2 pipeline: Stock Filter + Replay Engine (the ITCH -> OrderBook adapter) + driver.
 # Layering: orderbook (core) depends on nothing; itch (reader, parser, symbol directory) does
@@ -83,7 +111,7 @@ if(OB_BUILD_TESTS)
 
   # Decoder tests use small hand-built binary fixtures; the real ITCH file is never needed.
   add_executable(itch_tests tests/itch_test.cpp)
-  target_link_libraries(itch_tests PRIVATE itch GTest::gtest_main)
+  target_link_libraries(itch_tests PRIVATE itch ZLIB::ZLIB GTest::gtest_main)
   gtest_discover_tests(itch_tests)
 
   add_executable(itch_replay_tests tests/itch_replay_test.cpp tests/symbol_directory_test.cpp

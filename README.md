@@ -37,6 +37,11 @@ Requires CMake ≥ 3.20, a C++20 compiler (GCC 11+, Clang 14+, or Apple Clang 15
 (preinstalled on macOS and on GitHub's Ubuntu runners; `apt install zlib1g-dev` elsewhere).
 GoogleTest is downloaded automatically on first configure.
 
+Optional, recommended for ITCH replay: **zlib-ng** (`brew install zlib-ng`, or build it from
+source), which inflates the day's `.gz` file about 27% faster. CMake uses it automatically when
+it finds it (`-DOB_INFLATE=auto`, the default); `-DOB_INFLATE=zlib` or `-DOB_INFLATE=zlib-ng`
+forces one. The configure output and `--timing` both say which one a build uses.
+
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
@@ -113,6 +118,9 @@ from those samples; the rest is the difference. Without `--timing` the output is
 replay, so decompression overlaps decoding and the books. The bytes, and so every result, are
 the same; on the development VM the AAPL day went from 53 to 58 s down to 43 to 45 s. It is
 opt-in until it has been measured on more machines (see `docs/design.md`).
+
+Full AAPL day on the development VM, wall time: zlib 51.6 s; zlib-ng 34.1 to 35.2 s; zlib with
+`--reader-thread` 42.6 to 45.8 s; **zlib-ng with `--reader-thread` 25.8 to 28.1 s**.
 
 ## Historical Market Data Replay
 
@@ -524,8 +532,8 @@ to 64 B of hash index (both grow by doubling); before Stage 3 it was about 115 B
 
 To be done after correctness, and measured before and after, as in week 3:
 
-- **Faster decompression.** A pre-decompressed file, or a faster inflate library such as
-  libdeflate or zlib-ng.
+- ~~**Faster decompression.**~~ Done in Stage 3: zlib-ng (`OB_INFLATE`) and a reader thread
+  (`--reader-thread`). A pre-decompressed file is still an option, not adopted.
 - ~~**Flat level arrays** instead of `std::map`.~~ Done in Stage 3, step 3c: a sorted array
   per side, best price at the back (a price-indexed array does not fit ITCH's price range).
 - ~~**Intrusive order lists in a pool allocator** instead of `std::list` plus

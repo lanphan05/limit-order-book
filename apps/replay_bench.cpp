@@ -245,8 +245,9 @@ int main(int argc, char** argv) {
     const auto l0 = Clock::now();
     const std::vector<std::uint8_t> buf = load(a.path, a.frames, loaded);
     const double load_s = std::chrono::duration<double>(Clock::now() - l0).count();
-    std::printf("  loaded      %s frames, %s bytes in %.2f s (not timed below)\n",
-                with_commas(loaded).c_str(), with_commas(buf.size()).c_str(), load_s);
+    std::printf("  loaded      %s frames, %s bytes in %.2f s with %s (not timed below)\n",
+                with_commas(loaded).c_str(), with_commas(buf.size()).c_str(), load_s,
+                inflate_library());
 
     const RunResult warm = run_once(a, buf, nullptr);
     std::vector<double> secs;
