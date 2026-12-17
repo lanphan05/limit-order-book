@@ -3,7 +3,7 @@
 Status: done so far (details and numbers in `docs/design.md`): step 0 (measurement tooling),
 step 1a (reader thread, opt-in), step 1b (zlib-ng), step 1c (raw `.itch` input), step 2
 (decode in place, header-first filtering), step 3a/3b/3c (order pool, flat index, level
-arrays). Not started: 3d, 4, 5, 6.
+arrays), step 4 (latency by message type, allocation counts). Not started: 3d, 5, 6.
 Lan answered the open questions in section 7 on 2026-12-17: new libraries are fine (zlib-ng),
 a decompressed copy of the day is fine for benchmarking, and messages the replay does not use
 are no longer field-validated by default (`--validate-all` restores the Stage 2 behaviour).

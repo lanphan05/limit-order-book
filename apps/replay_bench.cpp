@@ -14,7 +14,12 @@
 //      window), decode(), the stock filter, the replay engine and the books.
 //   4. Checks that every run (warm-up included) produced the same counts, so a run that went
 //      wrong cannot be reported as fast.
-//   5. With --sample-every K, one more run with ReplayOptions::timing set prints the phase
+//   5. Counts heap allocations (a replaced global operator new) during every timed run, and
+//      how many of them happened while the second half of the buffer was replayed. Books and
+//      pools grow early in the day and then reuse their memory, so in a steady state that
+//      second-half count stays near zero while the frames keep coming: the proof that the
+//      replay does not allocate per message.
+//   6. With --sample-every K, one more run with ReplayOptions::timing set prints the phase
 //      breakdown and per-message latency percentiles. It is separate so that the clock reads
 //      of sampling never perturb the throughput runs.
 //
@@ -25,6 +30,7 @@
 // at the end includes the buffer itself.
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
@@ -32,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <vector>
@@ -40,6 +47,41 @@
 #include "orderbook/itch_stream.hpp"
 #include "orderbook/replay_timing.hpp"
 #include "orderbook/stock_filter.hpp"
+
+// Counting allocator for the whole program: every operator new adds one. Relaxed atomics,
+// because nothing is ordered by them; the replay itself is single-threaded here.
+namespace {
+std::atomic<std::uint64_t> g_allocations{0};
+std::atomic<std::uint64_t> g_allocated_bytes{0};
+
+void* counted_alloc(std::size_t n) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    g_allocated_bytes.fetch_add(n, std::memory_order_relaxed);
+    if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
+    throw std::bad_alloc();
+}
+void* counted_alloc_aligned(std::size_t n, std::align_val_t al) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    g_allocated_bytes.fetch_add(n, std::memory_order_relaxed);
+    const auto a = static_cast<std::size_t>(al);
+    const std::size_t rounded = n == 0 ? a : (n + a - 1) / a * a;  // aligned_alloc needs this
+    if (void* p = std::aligned_alloc(a, rounded)) return p;
+    throw std::bad_alloc();
+}
+}  // namespace
+
+void* operator new(std::size_t n) { return counted_alloc(n); }
+void* operator new[](std::size_t n) { return counted_alloc(n); }
+void* operator new(std::size_t n, std::align_val_t al) { return counted_alloc_aligned(n, al); }
+void* operator new[](std::size_t n, std::align_val_t al) { return counted_alloc_aligned(n, al); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -80,6 +122,35 @@ struct Fingerprint {
 struct RunResult {
     double seconds = 0;
     Fingerprint print;
+    std::uint64_t allocations = 0;       // operator new calls during the timed replay
+    std::uint64_t allocated_bytes = 0;
+    std::uint64_t late_allocations = 0;  // ... of which while replaying the second half
+};
+
+// Passes a MemorySource through and notes the allocation count when the first read at or past
+// the middle of the buffer happens (one relaxed load per 1 MiB read, so it costs nothing).
+class HalfwayMark final : public ByteSource {
+  public:
+    HalfwayMark(ByteSource& inner, std::size_t total) : inner_(inner), half_(total / 2) {}
+    std::ptrdiff_t read(std::uint8_t* dst, std::size_t n) override {
+        if (!marked_ && offset_ >= half_) {
+            mark_ = g_allocations.load(std::memory_order_relaxed);
+            marked_ = true;
+        }
+        const std::ptrdiff_t got = inner_.read(dst, n);
+        if (got > 0) offset_ += static_cast<std::size_t>(got);
+        return got;
+    }
+    std::string error() const override { return inner_.error(); }
+    bool marked() const { return marked_; }
+    std::uint64_t mark() const { return mark_; }
+
+  private:
+    ByteSource& inner_;
+    std::size_t half_;
+    std::size_t offset_ = 0;
+    bool marked_ = false;
+    std::uint64_t mark_ = 0;
 };
 
 [[noreturn]] void die(const char* message) {
@@ -196,32 +267,51 @@ std::vector<std::uint8_t> load(const std::string& path, std::uint64_t frames,
 }
 
 RunResult run_once(const Args& a, const std::vector<std::uint8_t>& buf, ReplayTiming* timing) {
-    MemorySource source(Bytes(buf.data(), buf.size()));
+    MemorySource memory(Bytes(buf.data(), buf.size()));
+    HalfwayMark source(memory, buf.size());
     ReplayOptions opt;
     opt.timing = timing;
     opt.validate_all = a.validate_all;
     RunResult out;
+    std::uint64_t a0 = 0;
+    std::uint64_t b0 = 0;
+    auto start = [&] {
+        a0 = g_allocations.load(std::memory_order_relaxed);
+        b0 = g_allocated_bytes.load(std::memory_order_relaxed);
+        return Clock::now();
+    };
+    // Called right after the clock stops, before the report or the filter is touched.
+    auto stop = [&] {
+        out.allocations = g_allocations.load(std::memory_order_relaxed) - a0;
+        out.allocated_bytes = g_allocated_bytes.load(std::memory_order_relaxed) - b0;
+        out.late_allocations =
+            source.marked() ? g_allocations.load(std::memory_order_relaxed) - source.mark() : 0;
+        out.late_allocations = std::min(out.late_allocations, out.allocations);
+    };
     auto finish = [&](const ReplayReport& r, std::uint64_t resting) {
         out.print = {r.frames, r.decode_errors, r.applied_messages, r.replay_problems, resting};
     };
     // Each filter is built before the clock starts and destroyed after it stops.
     if (a.mode == Mode::Ticker) {
         auto f = std::make_unique<SingleStockFilter>(a.ticker);
-        const auto t0 = Clock::now();
+        const auto t0 = start();
         const ReplayReport r = replay(source, *f, opt);
         out.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        stop();
         finish(r, f->book().order_count());
     } else if (a.mode == Mode::AllSymbols) {
         auto f = std::make_unique<AllStocksFilter>();
-        const auto t0 = Clock::now();
+        const auto t0 = start();
         const ReplayReport r = replay(source, *f, opt);
         out.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        stop();
         finish(r, f->live_orders());
     } else {
         DecodeOnlyFilter f;
-        const auto t0 = Clock::now();
+        const auto t0 = start();
         const ReplayReport r = replay(source, f, opt);
         out.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        stop();
         finish(r, 0);
     }
     return out;
@@ -258,10 +348,11 @@ int main(int argc, char** argv) {
     const RunResult warm = run_once(a, buf, nullptr);
     std::vector<double> secs;
     bool consistent = true;
+    RunResult last;
     for (int i = 0; i < a.runs; ++i) {
-        const RunResult r = run_once(a, buf, nullptr);
-        secs.push_back(r.seconds);
-        consistent = consistent && r.print == warm.print;
+        last = run_once(a, buf, nullptr);
+        secs.push_back(last.seconds);
+        consistent = consistent && last.print == warm.print;
     }
     std::vector<double> sorted = secs;
     std::sort(sorted.begin(), sorted.end());
@@ -282,6 +373,12 @@ int main(int argc, char** argv) {
         std::printf("  applied     %.2f M msgs/s at the median\n",
                     static_cast<double>(warm.print.applied) / median / 1e6);
     }
+    // Allocation counts are deterministic for a given input, so the last run stands for all.
+    std::printf("  heap allocs %s in the timed replay (%s bytes, %.3f per 1,000 frames); "
+                "%s while replaying the second half\n",
+                with_commas(last.allocations).c_str(), with_commas(last.allocated_bytes).c_str(),
+                n == 0 ? 0.0 : static_cast<double>(last.allocations) * 1000.0 / n,
+                with_commas(last.late_allocations).c_str());
     if (!consistent) {
         std::fprintf(stderr, "error: runs produced different results\n");
         return 2;

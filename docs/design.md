@@ -910,3 +910,57 @@ Write one entry per decision or optimization. Interviewers love this.
   3.9 GB of RAM, so the file is never fully cached). Plan target 5 (under 15 s from a raw file,
   at least 40% less than Stage 2 from the `.gz`) is met: 26.0 s vs 51.6 s from the `.gz`
   (50% less), 6.5 s from the raw file.
+
+### 2026-12-17: Stage 3, step 4: latency by message type, and allocation counts
+- **Context:** plan target 7 asks for replay p99 per message type and a steady state with no
+  per-message heap allocation.
+- **Latency by type:** `--timing` (both apps) already keeps one histogram per ITCH type for
+  messages applied to a book. Published here from `ob_replay_bench`, first 20M frames of the
+  day in memory, Release, device VM. Raw samples in ns, each including one clock read (mean
+  21 ns, step 41 ns, so anything under about 80 ns is at the clock's resolution):
+
+  | AAPL, every frame sampled | n | p50 | p90 | p99 | p99.9 |
+  | --- | --- | --- | --- | --- | --- |
+  | decode | 140,323 | 42 | 42 | 83 | 125 |
+  | header-only skip (other stocks) | 19,859,677 | 41 | 42 | 42 | 42 |
+  | applied, all types | 131,410 | 85 | 295 | 799 | 1,375 |
+  | `A` add order | 70,903 | 125 | 295 | 847 | 1,503 |
+  | `D` delete | 45,749 | 83 | 167 | 423 | 1,007 |
+  | `U` replace | 8,143 | 463 | 671 | 959 | 2,559 |
+  | `E` executed | 5,079 | 83 | 167 | 423 | 847 |
+
+  | All symbols, every 16th frame | n | p50 | p90 | p99 | p99.9 |
+  | --- | --- | --- | --- | --- | --- |
+  | decode | 1,250,000 | 42 | 42 | 83 | 85 |
+  | applied, all types | 1,249,443 | 125 | 423 | 751 | 1,823 |
+  | `A` add order | 502,095 | 167 | 335 | 671 | 2,431 |
+  | `D` delete | 437,272 | 125 | 463 | 751 | 959 |
+  | `U` replace | 109,159 | 251 | 639 | 1,007 | 1,791 |
+  | `F` add order with MPID | 53,808 | 167 | 463 | 1,183 | 6,015 |
+  | `X` cancel | 41,502 | 42 | 167 | 423 | 591 |
+
+  `U` is the slowest because it is a delete plus an add, often at a new price level.
+- **Allocation counts:** `ob_replay_bench` replaces the global `operator new` with a counting
+  one and reports, for each timed replay, the allocations and bytes, and how many allocations
+  came after the replay reached the middle of the buffer (noted at the first 1 MiB read past
+  the middle, so it costs one load per MiB).
+- **What it found:** the first numbers showed 733,842 allocations in the second half of the
+  all-symbols run. A backtrace probe traced 86% of them to `OrderBook::check_invariants`, which
+  runs once over every book at the end of each replay: it built a `std::string` naming each
+  level and each order before checking them, even when nothing failed. The messages are now
+  built only on failure. The check itself is unchanged.
+- **Result (20M frames in memory, 3 runs, median):**
+
+  | Mode | Before | After |
+  | --- | --- | --- |
+  | AAPL: allocations / in the second half | 22,617 / 4,725 | 17,892 / **0** |
+  | All symbols: allocations / in the second half | 948,335 / 733,842 | 220,189 / 5,696 |
+  | All symbols: median time | 6.414 s | **4.823 s** |
+  | Decode only: allocations | 1 (the 1 MiB read window) | 1 |
+
+  The remaining allocations, traced the same way, are all capacity growth: the order pool, the
+  level pool and the ladders doubling, the index rehashing, and new books when a stock first
+  appears. They happen when a book reaches a new high-water mark, not per message, and stop
+  once the books reach their working size (the AAPL run's second half has none). The AAPL
+  first-half allocations are mostly the stock directory (one entry per `R` message).
+  All tests pass, and the all-symbols summary CSV on the 48M-frame prefix is unchanged.

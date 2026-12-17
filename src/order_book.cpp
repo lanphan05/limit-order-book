@@ -351,38 +351,50 @@ bool OrderBook::check_invariants(std::string* error) const {
 
     std::size_t resting = 0;
     std::size_t live_levels = 0;
+    // The messages are built only on failure, so a passing check allocates nothing (it runs
+    // over every resting order at the end of each replay).
+    auto level_fail = [&](Price price, const char* what) {
+        return fail("level at price " + std::to_string(price) + what);
+    };
+    auto order_fail = [&](OrderId id, const char* what) {
+        return fail("order " + std::to_string(id) + what);
+    };
     auto check_side = [&](Side side) -> bool {
         const Ladder& l = ladder(side);
         for (std::size_t i = 0; i < l.size(); ++i) {
             const LevelRef& ref = l[i];
-            const std::string at = "level at price " + std::to_string(ref.price);
             if (i > 0 && !sorts_before(side, l[i - 1].price, ref.price)) {
-                return fail(at + ": price ladder out of order");
+                return level_fail(ref.price, ": price ladder out of order");
             }
-            if (ref.level >= levels_.size()) return fail(at + ": refers outside the level pool");
+            if (ref.level >= levels_.size()) {
+                return level_fail(ref.price, ": refers outside the level pool");
+            }
             const Level& level = levels_[ref.level];
-            if (level.price != ref.price) return fail(at + ": level holds another price");
-            if (level.count == 0 || level.head == kNil) return fail("empty " + at);
+            if (level.price != ref.price) return level_fail(ref.price, ": level holds another price");
+            if (level.count == 0 || level.head == kNil) return level_fail(ref.price, " is empty");
             ++live_levels;
             std::uint32_t prev = kNil;
             std::uint32_t walked = 0;
             for (std::uint32_t n = level.head; n != kNil; n = nodes_[n].next) {
-                if (n >= nodes_.size()) return fail(at + ": links outside the pool");
-                if (++walked > level.count) return fail(at + ": more orders than its count");
+                if (n >= nodes_.size()) return level_fail(ref.price, ": links outside the pool");
+                if (++walked > level.count) {
+                    return level_fail(ref.price, ": more orders than its count");
+                }
                 const Node& node = nodes_[n];
                 const Order& o = node.order;
                 ++resting;
-                const std::string where = "order " + std::to_string(o.id);
-                if (node.prev != prev) return fail(where + ": broken prev link");
-                if (node.level != ref.level) return fail(where + ": points at another level");
-                if (o.quantity == 0) return fail(where + " has zero quantity");
-                if (o.side != side) return fail(where + " is on the wrong side");
-                if (o.price != ref.price) return fail(where + " is in the wrong level");
-                if (index_.find(o.id) != n) return fail(where + ": index points somewhere else");
+                if (node.prev != prev) return order_fail(o.id, ": broken prev link");
+                if (node.level != ref.level) return order_fail(o.id, ": points at another level");
+                if (o.quantity == 0) return order_fail(o.id, " has zero quantity");
+                if (o.side != side) return order_fail(o.id, " is on the wrong side");
+                if (o.price != ref.price) return order_fail(o.id, " is in the wrong level");
+                if (index_.find(o.id) != n) {
+                    return order_fail(o.id, ": index points somewhere else");
+                }
                 prev = n;
             }
-            if (walked != level.count) return fail(at + ": count is wrong");
-            if (level.tail != prev) return fail(at + ": wrong tail");
+            if (walked != level.count) return level_fail(ref.price, ": count is wrong");
+            if (level.tail != prev) return level_fail(ref.price, ": wrong tail");
         }
         return true;
     };

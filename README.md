@@ -113,6 +113,9 @@ Two tools measure the ITCH replay path itself. The plan they serve is in
 `decode()` and the filter + book call on every Nth frame. Decode and book totals are estimates
 from those samples; the rest is the difference. Without `--timing` the output is unchanged.
 `ob_replay_bench` checks that every run produced the same counts before it reports a time.
+It also counts heap allocations during each timed replay (a replaced `operator new`), and how
+many of them came while replaying the second half of the buffer. With one ticker that second
+number is 0: after the books reach their working size, a message never allocates.
 
 `--reader-thread` (either mode) runs gunzip on a second thread that hands 1 MiB chunks to the
 replay, so decompression overlaps decoding and the books. The bytes, and so every result, are
