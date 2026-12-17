@@ -1,6 +1,7 @@
 #include "orderbook/order_book.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -12,49 +13,47 @@ bool crosses(Side taker_side, Price taker_price, Price level_price) {
     return taker_side == Side::Buy ? level_price <= taker_price : level_price >= taker_price;
 }
 
+// Ladder order: bids ascending, asks descending, so the best price is at the back.
+bool sorts_before(Side side, Price a, Price b) {
+    return side == Side::Buy ? a < b : a > b;
+}
+
+// First position in `l` whose price does not sort before `price` (lower_bound). Activity
+// clusters at the best price, which is at the back, so look at the last few entries first and
+// fall back to a binary search over the rest.
+template <typename Ladder, typename Price_>
+auto ladder_position(Ladder& l, Side side, Price_ price) {
+    constexpr std::size_t kScan = 8;
+    auto it = l.end();
+    for (std::size_t i = 0; i < kScan && it != l.begin(); ++i) {
+        auto prev = std::prev(it);
+        if (!sorts_before(side, price, prev->price)) {  // prev->price <= price in ladder order
+            return prev->price == price ? prev : it;
+        }
+        it = prev;
+    }
+    return std::lower_bound(l.begin(), it, price, [side](const auto& r, Price_ p) {
+        return sorts_before(side, r.price, p);
+    });
+}
+
+template <typename Vector>
+void grow_for_one(Vector& v, std::size_t limit) {
+    if (v.size() < v.capacity()) return;
+    if (v.size() >= limit) throw std::length_error("OrderBook: too many orders or levels");
+    v.reserve(std::max<std::size_t>(8, v.capacity() * 2));
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
-// Copying
+// Pools, FIFO links, ladders and index
 // ---------------------------------------------------------------------------------------------
-OrderBook::OrderBook(const OrderBook& other)
-    : bids_(other.bids_),
-      asks_(other.asks_),
-      nodes_(other.nodes_),
-      free_head_(other.free_head_),
-      index_(other.index_) {
-    relink_levels();
-}
-
-OrderBook& OrderBook::operator=(const OrderBook& other) {
-    if (this != &other) {
-        OrderBook copy(other);
-        *this = std::move(copy);
-    }
-    return *this;
-}
-
-void OrderBook::relink_levels() {
-    auto relink = [&](auto& book) {
-        for (auto& [price, level] : book) {
-            for (std::uint32_t n = level.head; n != kNil; n = nodes_[n].next) {
-                nodes_[n].level = &level;
-            }
-        }
-    };
-    relink(bids_);
-    relink(asks_);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Pool, FIFO links and index
-// ---------------------------------------------------------------------------------------------
-void OrderBook::reserve_one() {
+void OrderBook::reserve_one(Side side) {
     index_.reserve_one();
-    if (free_head_ == kNil && nodes_.size() == nodes_.capacity()) {
-        if (nodes_.size() >= kNil) throw std::length_error("OrderBook: too many orders");
-        nodes_.reserve(std::max<std::size_t>(16, nodes_.capacity() * 2));
-    }
+    if (free_head_ == kNil) grow_for_one(nodes_, kNil);
+    if (free_level_ == kNil) grow_for_one(levels_, kNil);
+    grow_for_one(ladder(side), kNil);
 }
 
 std::uint32_t OrderBook::alloc_node(const Order& order) {
@@ -69,21 +68,22 @@ std::uint32_t OrderBook::alloc_node(const Order& order) {
     Node& node = nodes_[n];
     node.order = order;
     node.prev = node.next = kNil;
-    node.level = nullptr;
+    node.level = kNil;
     return n;
 }
 
 void OrderBook::free_node(std::uint32_t n) {
     Node& node = nodes_[n];
-    node.level = nullptr;
+    node.level = kNil;
     node.prev = kNil;
     node.next = free_head_;
     free_head_ = n;
 }
 
-void OrderBook::link_back(Level& level, std::uint32_t n) {
+void OrderBook::link_back(std::uint32_t lv, std::uint32_t n) {
+    Level& level = levels_[lv];
     Node& node = nodes_[n];
-    node.level = &level;
+    node.level = lv;
     node.prev = level.tail;
     node.next = kNil;
     if (level.tail != kNil) {
@@ -95,7 +95,8 @@ void OrderBook::link_back(Level& level, std::uint32_t n) {
     ++level.count;
 }
 
-void OrderBook::unlink(Level& level, std::uint32_t n) {
+void OrderBook::unlink(std::uint32_t lv, std::uint32_t n) {
+    Level& level = levels_[lv];
     Node& node = nodes_[n];
     if (node.prev != kNil) {
         nodes_[node.prev].next = node.next;
@@ -108,43 +109,68 @@ void OrderBook::unlink(Level& level, std::uint32_t n) {
         level.tail = node.prev;
     }
     node.prev = node.next = kNil;
-    node.level = nullptr;
+    node.level = kNil;
     --level.count;
 }
 
-template <typename Book>
-void OrderBook::erase_level_if_empty(Book& book, Price price) {
-    auto it = book.find(price);
-    if (it != book.end() && it->second.count == 0) book.erase(it);
+std::uint32_t OrderBook::find_level(Side side, Price price) const {
+    const Ladder& l = ladder(side);
+    auto it = ladder_position(l, side, price);
+    return it != l.end() && it->price == price ? it->level : kNil;
+}
+
+std::uint32_t OrderBook::level_at(Side side, Price price) {
+    Ladder& l = ladder(side);
+    auto it = ladder_position(l, side, price);
+    if (it != l.end() && it->price == price) return it->level;
+
+    std::uint32_t lv;
+    if (free_level_ != kNil) {
+        lv = free_level_;
+        free_level_ = levels_[lv].head;
+    } else {
+        lv = static_cast<std::uint32_t>(levels_.size());
+        levels_.emplace_back();  // capacity reserved by reserve_one(): no reallocation
+    }
+    levels_[lv] = Level{price, kNil, kNil, 0};
+    l.insert(it, LevelRef{price, lv});  // capacity reserved: shifts only the better levels
+    return lv;
+}
+
+void OrderBook::drop_level_if_empty(Side side, std::uint32_t lv) {
+    Level& level = levels_[lv];
+    if (level.count != 0) return;
+    Ladder& l = ladder(side);
+    if (!l.empty() && l.back().level == lv) {
+        l.pop_back();  // the common case: the best level emptied
+    } else {
+        l.erase(ladder_position(l, side, level.price));
+    }
+    level.head = free_level_;
+    level.tail = kNil;
+    free_level_ = lv;
 }
 
 void OrderBook::erase(std::uint32_t n) {
+    const std::uint32_t lv = nodes_[n].level;
     const Order order = nodes_[n].order;
-    Level& level = *nodes_[n].level;
     index_.erase(order.id);
-    unlink(level, n);
+    unlink(lv, n);
     free_node(n);
-    if (level.count == 0) {
-        if (order.side == Side::Buy) {
-            erase_level_if_empty(bids_, order.price);
-        } else {
-            erase_level_if_empty(asks_, order.price);
-        }
-    }
+    drop_level_if_empty(order.side, lv);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Live matching
 // ---------------------------------------------------------------------------------------------
-template <typename Book>
-void OrderBook::match(Order& taker, Book& book, bool is_market, std::vector<Trade>& trades) {
+void OrderBook::match(Order& taker, Side book_side, bool is_market, std::vector<Trade>& trades) {
+    Ladder& book = ladder(book_side);
     while (taker.quantity > 0 && !book.empty()) {
-        auto level_it = book.begin();  // best price on the opposite side
-        if (!is_market && !crosses(taker.side, taker.price, level_it->first)) break;
+        const LevelRef best = book.back();  // best price on the opposite side
+        if (!is_market && !crosses(taker.side, taker.price, best.price)) break;
 
-        Level& level = level_it->second;
-        while (taker.quantity > 0 && level.head != kNil) {
-            const std::uint32_t n = level.head;  // oldest order at this price = time priority
+        while (taker.quantity > 0 && levels_[best.level].head != kNil) {
+            const std::uint32_t n = levels_[best.level].head;  // oldest order = time priority
             Order& maker = nodes_[n].order;
             const Quantity fill = std::min(taker.quantity, maker.quantity);
             trades.push_back({maker.id, taker.id, maker.price, fill});
@@ -152,19 +178,19 @@ void OrderBook::match(Order& taker, Book& book, bool is_market, std::vector<Trad
             maker.quantity -= fill;
             if (maker.quantity == 0) {
                 index_.erase(maker.id);
-                unlink(level, n);
+                unlink(best.level, n);
                 free_node(n);
             }
         }
-        if (level.count == 0) book.erase(level_it);
+        drop_level_if_empty(book_side, best.level);
     }
 }
 
 void OrderBook::rest(const Order& order) {
-    reserve_one();  // may throw; nothing has changed yet
-    Level& level = order.side == Side::Buy ? bids_[order.price] : asks_[order.price];  // may throw
+    reserve_one(order.side);  // may throw; nothing has changed yet
+    const std::uint32_t lv = level_at(order.side, order.price);
     const std::uint32_t n = alloc_node(order);
-    link_back(level, n);
+    link_back(lv, n);
     index_.insert(order.id, n);
 }
 
@@ -173,11 +199,7 @@ std::vector<Trade> OrderBook::add_limit(OrderId id, Side side, Price price, Quan
     if (price <= 0 || quantity == 0 || index_.contains(id)) return trades;
 
     Order taker{id, side, price, quantity};
-    if (side == Side::Buy) {
-        match(taker, asks_, /*is_market=*/false, trades);
-    } else {
-        match(taker, bids_, /*is_market=*/false, trades);
-    }
+    match(taker, side == Side::Buy ? Side::Sell : Side::Buy, /*is_market=*/false, trades);
     if (taker.quantity > 0) rest(taker);
     return trades;
 }
@@ -187,11 +209,7 @@ std::vector<Trade> OrderBook::add_market(OrderId id, Side side, Quantity quantit
     if (quantity == 0) return trades;
 
     Order taker{id, side, /*price=*/0, quantity};
-    if (side == Side::Buy) {
-        match(taker, asks_, /*is_market=*/true, trades);
-    } else {
-        match(taker, bids_, /*is_market=*/true, trades);
-    }
+    match(taker, side == Side::Buy ? Side::Sell : Side::Buy, /*is_market=*/true, trades);
     return trades;
 }
 
@@ -262,25 +280,20 @@ OrderBook::ReplayResult OrderBook::replace(OrderId old_id, OrderId new_id, Price
     if (new_id != old_id && index_.contains(new_id)) return ReplayResult::DuplicateId;
 
     // Move the same pool node to the back of the new level: no allocation unless the new price
-    // opens a level (try_emplace runs before anything changes, so a throw leaves the book as it
-    // was). Then drop the old level if it is now empty.
+    // opens a level, and that room is reserved before anything changes, so a throw leaves the
+    // book as it was. Then drop the old level if it is now empty.
+    const Side side = nodes_[n].order.side;
+    reserve_one(side);  // may throw; nothing has changed yet
+    const std::uint32_t from = nodes_[n].level;
+    const std::uint32_t to = level_at(side, new_price);
+    unlink(from, n);
+    link_back(to, n);
+    if (from != to) drop_level_if_empty(side, from);
+
     Order& order = nodes_[n].order;
-    const Price old_price = order.price;
-    auto move_node = [&](auto& book) {
-        Level& to = book.try_emplace(new_price).first->second;  // may throw: nothing changed yet
-        unlink(*nodes_[n].level, n);
-        link_back(to, n);
-        if (old_price != new_price) erase_level_if_empty(book, old_price);
-    };
-    if (order.side == Side::Buy) {
-        move_node(bids_);
-    } else {
-        move_node(asks_);
-    }
     order.id = new_id;
     order.price = new_price;
     order.quantity = new_quantity;
-
     if (new_id != old_id) {
         // Re-key: erase + insert keeps the table's size, so insert needs no new capacity.
         index_.erase(old_id);
@@ -299,19 +312,14 @@ const Order* OrderBook::find(OrderId id) const {
 
 void OrderBook::depth(Side side, std::size_t levels, std::vector<LevelSummary>& out) const {
     out.clear();
-    auto collect = [&](const auto& book) {
-        for (auto it = book.begin(); it != book.end() && out.size() < levels; ++it) {
-            LevelSummary s{it->first, 0, it->second.count};
-            for (std::uint32_t n = it->second.head; n != kNil; n = nodes_[n].next) {
-                s.quantity += nodes_[n].order.quantity;
-            }
-            out.push_back(s);
+    const Ladder& l = ladder(side);
+    for (auto it = l.rbegin(); it != l.rend() && out.size() < levels; ++it) {
+        const Level& level = levels_[it->level];
+        LevelSummary s{it->price, 0, level.count};
+        for (std::uint32_t n = level.head; n != kNil; n = nodes_[n].next) {
+            s.quantity += nodes_[n].order.quantity;
         }
-    };
-    if (side == Side::Buy) {
-        collect(bids_);
-    } else {
-        collect(asks_);
+        out.push_back(s);
     }
 }
 
@@ -323,19 +331,14 @@ std::vector<OrderBook::LevelSummary> OrderBook::depth(Side side, std::size_t lev
 
 OrderBook::SideSummary OrderBook::side_summary(Side side) const {
     SideSummary sum;
-    auto collect = [&](const auto& book) {
-        sum.levels = book.size();
-        for (const auto& [price, level] : book) {
-            sum.orders += level.count;
-            for (std::uint32_t n = level.head; n != kNil; n = nodes_[n].next) {
-                sum.quantity += nodes_[n].order.quantity;
-            }
+    const Ladder& l = ladder(side);
+    sum.levels = l.size();
+    for (const LevelRef& ref : l) {
+        const Level& level = levels_[ref.level];
+        sum.orders += level.count;
+        for (std::uint32_t n = level.head; n != kNil; n = nodes_[n].next) {
+            sum.quantity += nodes_[n].order.quantity;
         }
-    };
-    if (side == Side::Buy) {
-        collect(bids_);
-    } else {
-        collect(asks_);
     }
     return sum;
 }
@@ -347,51 +350,54 @@ bool OrderBook::check_invariants(std::string* error) const {
     };
 
     std::size_t resting = 0;
-    auto check_side = [&](const auto& book, Side side) -> bool {
-        for (const auto& [price, level] : book) {
-            if (level.count == 0 || level.head == kNil) {
-                return fail("empty level at price " + std::to_string(price));
+    std::size_t live_levels = 0;
+    auto check_side = [&](Side side) -> bool {
+        const Ladder& l = ladder(side);
+        for (std::size_t i = 0; i < l.size(); ++i) {
+            const LevelRef& ref = l[i];
+            const std::string at = "level at price " + std::to_string(ref.price);
+            if (i > 0 && !sorts_before(side, l[i - 1].price, ref.price)) {
+                return fail(at + ": price ladder out of order");
             }
+            if (ref.level >= levels_.size()) return fail(at + ": refers outside the level pool");
+            const Level& level = levels_[ref.level];
+            if (level.price != ref.price) return fail(at + ": level holds another price");
+            if (level.count == 0 || level.head == kNil) return fail("empty " + at);
+            ++live_levels;
             std::uint32_t prev = kNil;
             std::uint32_t walked = 0;
             for (std::uint32_t n = level.head; n != kNil; n = nodes_[n].next) {
-                if (n >= nodes_.size()) return fail("level links outside the pool");
-                if (++walked > level.count) {
-                    return fail("level at price " + std::to_string(price) +
-                                " has more orders than its count (or a cycle)");
-                }
+                if (n >= nodes_.size()) return fail(at + ": links outside the pool");
+                if (++walked > level.count) return fail(at + ": more orders than its count");
                 const Node& node = nodes_[n];
                 const Order& o = node.order;
                 ++resting;
                 const std::string where = "order " + std::to_string(o.id);
                 if (node.prev != prev) return fail(where + ": broken prev link");
-                if (node.level != &level) return fail(where + ": points at another level");
+                if (node.level != ref.level) return fail(where + ": points at another level");
                 if (o.quantity == 0) return fail(where + " has zero quantity");
                 if (o.side != side) return fail(where + " is on the wrong side");
-                if (o.price != price) return fail(where + " is in the wrong level");
+                if (o.price != ref.price) return fail(where + " is in the wrong level");
                 if (index_.find(o.id) != n) return fail(where + ": index points somewhere else");
                 prev = n;
             }
-            if (walked != level.count) {
-                return fail("level at price " + std::to_string(price) + " count is wrong");
-            }
-            if (level.tail != prev) return fail("level at price " + std::to_string(price) +
-                                                " has a wrong tail");
+            if (walked != level.count) return fail(at + ": count is wrong");
+            if (level.tail != prev) return fail(at + ": wrong tail");
         }
         return true;
     };
-    if (!check_side(bids_, Side::Buy) || !check_side(asks_, Side::Sell)) return false;
+    if (!check_side(Side::Buy) || !check_side(Side::Sell)) return false;
     // Every resting order is indexed and points back at itself, so equal counts mean the index
     // has no extra (stale) entries.
     if (resting != index_.size()) {
         return fail("index has " + std::to_string(index_.size()) + " entries but " +
                     std::to_string(resting) + " orders are resting");
     }
-    // Every pool node is either resting or on the free list.
+    // Every pool node and every level is either in use or on its free list.
     std::size_t free_nodes = 0;
     for (std::uint32_t n = free_head_; n != kNil; n = nodes_[n].next) {
-        if (n >= nodes_.size() || nodes_[n].level != nullptr || ++free_nodes > nodes_.size()) {
-            return fail("free list is corrupt");
+        if (n >= nodes_.size() || nodes_[n].level != kNil || ++free_nodes > nodes_.size()) {
+            return fail("free node list is corrupt");
         }
     }
     if (resting + free_nodes != nodes_.size()) {
@@ -399,30 +405,38 @@ bool OrderBook::check_invariants(std::string* error) const {
                     std::to_string(resting) + " resting + " + std::to_string(free_nodes) +
                     " free");
     }
+    std::size_t free_levels = 0;
+    for (std::uint32_t lv = free_level_; lv != kNil; lv = levels_[lv].head) {
+        if (lv >= levels_.size() || levels_[lv].count != 0 || ++free_levels > levels_.size()) {
+            return fail("free level list is corrupt");
+        }
+    }
+    if (live_levels + free_levels != levels_.size()) {
+        return fail("level pool has " + std::to_string(levels_.size()) + " levels but " +
+                    std::to_string(live_levels) + " in use + " + std::to_string(free_levels) +
+                    " free");
+    }
     return true;
 }
 
 std::optional<Price> OrderBook::best_bid() const {
     if (bids_.empty()) return std::nullopt;
-    return bids_.begin()->first;
+    return bids_.back().price;
 }
 
 std::optional<Price> OrderBook::best_ask() const {
     if (asks_.empty()) return std::nullopt;
-    return asks_.begin()->first;
+    return asks_.back().price;
 }
 
 Quantity OrderBook::volume_at(Side side, Price price) const {
-    auto sum = [&](const auto& book) -> Quantity {
-        auto it = book.find(price);
-        if (it == book.end()) return 0;
-        Quantity total = 0;
-        for (std::uint32_t n = it->second.head; n != kNil; n = nodes_[n].next) {
-            total += nodes_[n].order.quantity;
-        }
-        return total;
-    };
-    return side == Side::Buy ? sum(bids_) : sum(asks_);
+    const std::uint32_t lv = find_level(side, price);
+    if (lv == kNil) return 0;
+    Quantity total = 0;
+    for (std::uint32_t n = levels_[lv].head; n != kNil; n = nodes_[n].next) {
+        total += nodes_[n].order.quantity;
+    }
+    return total;
 }
 
 }  // namespace ob

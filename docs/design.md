@@ -790,3 +790,41 @@ Write one entry per decision or optimization. Interviewers love this.
   misses: the book's map root, the `std::map` walk to the price level on every add (O(log L)
   pointer hops), the pool node and the index slot. Step 3c (levels in a contiguous sorted
   array) targets the map walk.
+
+### 2026-12-17: Stage 3, step 3c: price levels in sorted arrays instead of `std::map`
+- **Context:** after 3a/3b, all-symbols replay was still 91% routing + book. Every add walked
+  a `std::map` to its price level (O(log L) node hops, each a likely cache miss across 8,906
+  books), and every new level allocated a map node.
+- **Options considered:** a price-indexed array per book (O(1), but ITCH prices run from
+  $0.0001 to BRK.A's six figures, so the array would need a sliding window and a fallback); a
+  B-tree (another dependency or a lot of code); a sorted `std::vector` per side with the best
+  price at the back (chosen: simple, contiguous, and the top of the book is where the action is).
+- **Choice and why:**
+  - Each side is a `std::vector<{price, level index}>`: bids ascending, asks descending, so
+    the best level is `back()` and an emptied best level is a `pop_back()`.
+  - Lookups scan the last 8 entries from the back, then binary search the rest. A first
+    version that only checked `back()` before a full binary search made the live-matching
+    benchmark 10 to 20% slower (its adds land 0..49 ticks behind the best); the short scan
+    removed that.
+  - Levels live in their own pool with a free list; nodes refer to levels by index, so the
+    book copies and moves with the defaults again (the 3b `relink_levels` copy constructor is
+    gone).
+  - All room (index, node pool, level pool, ladder) is reserved before any change, so an
+    allocation failure still leaves the book unchanged.
+  - `check_invariants` adds: ladders strictly ordered, each ladder entry's level holds that
+    price, and every level is in use or free.
+- **Verification:** all 193 unit tests (including the 60,000-operation differential test)
+  pass in Release and ASan/UBSan; `benchmark_smoke` passes; the real-data test passes 7/7;
+  AAPL snapshot CSV, all-symbols summary CSV and both text summaries on the 1.5 GB prefix are
+  byte-identical to Stage 2.
+- **Result (device VM, back-to-back, `ob_replay_bench --all-symbols`):**
+
+  | Run | 3b (`std::map` levels) | 3c (sorted arrays) |
+  | --- | --- | --- |
+  | 20 M frames, 7 runs (first version, back() check only) | 5.735 s (min 5.45) | 4.809 s (min 4.24) |
+  | 20 M frames, 7 runs (final, 8-entry scan) | 7.476 s (min 7.02) | **5.276 s** (min 4.24) |
+  | `ob_benchmark` default, two alternating pairs | 17.28 / 17.48 M ops/s | 16.76 / 17.58 M ops/s |
+
+  So **16 to 29% less time** for all symbols (and about 40% less than the 8.88 s Stage 2
+  number from the same command earlier in the day), with live matching unchanged. Memory is
+  unchanged within noise (918 vs 924 MB including the 646 MB input buffer).

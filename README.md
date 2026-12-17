@@ -22,7 +22,7 @@ system-design question in those interviews.
 | --- | --- |
 | CMake + GoogleTest + clang-format + GitHub Actions CI (with ASan/UBSan) | ✅ |
 | `Order`, `Trade`, integer-tick prices | ✅ |
-| Book: `std::map` levels, pooled intrusive FIFO per level, flat hash index (Stage 3; was `std::list` + `unordered_map`) | ✅ |
+| Book: sorted level arrays, pooled intrusive FIFO per level, flat hash index (Stage 3; was `std::map` + `std::list` + `unordered_map`) | ✅ |
 | `add_limit`, `add_market`, `cancel`, `best_bid/ask`, `volume_at` | ✅ |
 | 173 passing tests (unit, synthetic ITCH scenarios) + an opt-in real-data AAPL test | ✅ |
 | `modify` | 🟡 **your exercise**: 4 tests waiting (see below) |
@@ -489,11 +489,11 @@ n = resting orders, L = price levels on one side, k = orders at one level, d = s
 | Decode one message | O(1) | fixed layouts; bounds-checked |
 | Route one message | O(1) | 16-bit locate compare (single) or array index (all symbols) |
 | Directory register / lookup | O(1) average | two hash maps; symbols fit in small-string storage |
-| `add_resting` | O(log L) + O(1) avg | map level lookup + hash index insert |
+| `add_resting` | O(1) near the best price, else O(log L) + shift | level found by scanning back from the best, then binary search; hash index insert |
 | `reduce` (partial) | O(1) avg | hash lookup; keeps queue position |
 | `reduce` to zero, `cancel` | O(1) avg + O(log L) | empty level erased |
 | `replace` | O(1) avg + O(log L) | same pool node relinked and re-keyed: no allocation |
-| Best bid / ask | O(1) | `map::begin` |
+| Best bid / ask | O(1) | back of the level array |
 | Snapshot | O(n) | side totals walk the side; top levels O(d + orders in them) |
 | Invariant check | O(n) | optional, every N messages |
 
@@ -526,7 +526,8 @@ To be done after correctness, and measured before and after, as in week 3:
 
 - **Faster decompression.** A pre-decompressed file, or a faster inflate library such as
   libdeflate or zlib-ng.
-- **Flat price-indexed level arrays** instead of `std::map`, so level lookup is O(1).
+- ~~**Flat level arrays** instead of `std::map`.~~ Done in Stage 3, step 3c: a sorted array
+  per side, best price at the back (a price-indexed array does not fit ITCH's price range).
 - ~~**Intrusive order lists in a pool allocator** instead of `std::list` plus
   `std::unordered_map` nodes.~~ Done in Stage 3, step 3a/3b (see `docs/design.md`).
 - **Cached per-level and per-side totals**, making snapshots O(d).
@@ -584,8 +585,10 @@ docs/performance-plan.md          Stage 3 plan: sequence, methodology, acceptanc
 ## Design (baseline)
 
 - **Prices are integer ticks**, never `double`, so equality and map keys are exact.
-- **Bids** live in `std::map<Price, Level, std::greater<>>` (best = highest first),
-  **asks** in `std::map<Price, Level, std::less<>>` (best = lowest first).
+- **Each side** is a sorted `std::vector` of {price, level} with the best price at the back
+  (bids ascending, asks descending); levels themselves sit in a pool. Most changes happen at the
+  top of the book, so finding a level usually means looking at the last few entries.
+  (Weeks 1 and 2 used `std::map`.)
 - **Each level** is an intrusive FIFO through a pool of order nodes (prev/next indices):
   append at the back, fill from the front (time priority). Freed nodes are reused, so a busy
   book stops allocating once it has grown. (Weeks 1 and 2 used `std::list<Order>`.)

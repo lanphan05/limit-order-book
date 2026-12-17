@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <functional>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,20 +16,12 @@ namespace ob {
 // Layout (Stage 3; the week 1 version used std::list levels and std::unordered_map):
 //   - orders in a pooled array of nodes with a free list; each price level is an intrusive
 //     FIFO through that pool
-//   - bids: std::map sorted high -> low, asks: std::map sorted low -> high
+//   - each side is a sorted vector of price levels, best price at the back (levels pooled too)
 //   - index: flat hash table, order id -> pool node, for O(1) cancel
 //
 // Not thread-safe. One book per symbol.
 class OrderBook {
   public:
-    OrderBook() = default;
-    // Copies re-point every pool node at the copy's own levels. Moves keep the std::map nodes,
-    // so those pointers stay valid as they are.
-    OrderBook(const OrderBook& other);
-    OrderBook& operator=(const OrderBook& other);
-    OrderBook(OrderBook&&) noexcept = default;
-    OrderBook& operator=(OrderBook&&) noexcept = default;
-    ~OrderBook() = default;
 
     // Adds a limit order. Crosses the spread first (as a taker), then rests any remainder.
     // Returns the trades it produced. Duplicate ids, non-positive prices (price <= 0) and zero
@@ -136,50 +127,65 @@ class OrderBook {
     bool contains(OrderId id) const { return index_.contains(id); }
 
   private:
-    // Stage 3 layout (step 3a/3b). Orders live in one pool of nodes, reused through a free list;
-    // each price level is an intrusive FIFO (head/tail/prev/next are pool indices), so adding or
-    // removing an order allocates nothing once the pool and index have grown. The index is a
-    // flat open-addressing table from order id to pool index. Levels stay in std::map, ordered
-    // best first, whose nodes do not move, so a pool node can point at its level directly.
+    // Stage 3 layout. Orders live in one pool of nodes, reused through a free list; each price
+    // level is an intrusive FIFO through that pool (head/tail/prev/next are pool indices). Levels
+    // live in a second pool. Each side is a "ladder": a sorted std::vector of {price, level}
+    // with the best price at the back, so the best level is back(), and finding a level is a
+    // binary search over contiguous memory instead of a std::map walk. Nodes refer to levels
+    // by index, so the book copies and moves with the defaults. The index is a flat
+    // open-addressing table from order id to pool node.
     static constexpr std::uint32_t kNil = UINT32_MAX;
 
     struct Level {
-        std::uint32_t head = kNil;  // oldest order (front of the FIFO)
+        Price price = 0;
+        std::uint32_t head = kNil;  // oldest order (front of the FIFO); free list link when free
         std::uint32_t tail = kNil;  // newest order
-        std::uint32_t count = 0;
+        std::uint32_t count = 0;    // 0 only while the level is free
     };
-    using Bids = std::map<Price, Level, std::greater<>>;
-    using Asks = std::map<Price, Level, std::less<>>;
+    struct LevelRef {
+        Price price;
+        std::uint32_t level;
+    };
+    // Bids ascending, asks descending: the best price is always at the back.
+    using Ladder = std::vector<LevelRef>;
 
     struct Node {
         Order order{};
         std::uint32_t prev = kNil;
-        std::uint32_t next = kNil;  // also links the free list
-        Level* level = nullptr;     // nullptr while the node is free
+        std::uint32_t next = kNil;   // also links the free list
+        std::uint32_t level = kNil;  // kNil while the node is free
     };
 
+    Ladder& ladder(Side side) { return side == Side::Buy ? bids_ : asks_; }
+    const Ladder& ladder(Side side) const { return side == Side::Buy ? bids_ : asks_; }
+
     // Matches `taker` against the opposite side while prices cross (or always, for market).
-    template <typename Book>
-    void match(Order& taker, Book& book, bool is_market, std::vector<Trade>& trades);
+    void match(Order& taker, Side book_side, bool is_market, std::vector<Trade>& trades);
 
     // Rests `order` at the back of its level. Strong guarantee: if an allocation throws, the
     // book is unchanged.
     void rest(const Order& order);
 
-    // Makes sure one more order fits in the pool and the index (may allocate and throw).
-    void reserve_one();
+    // Room for one more order in the pool and the index, and one more level on `side` (may
+    // allocate and throw; changes nothing else).
+    void reserve_one(Side side);
     std::uint32_t alloc_node(const Order& order);  // after reserve_one(): never throws
     void free_node(std::uint32_t n);
-    void link_back(Level& level, std::uint32_t n);
-    void unlink(Level& level, std::uint32_t n);
+    void link_back(std::uint32_t level, std::uint32_t n);
+    void unlink(std::uint32_t level, std::uint32_t n);
+    // The level at `price` on `side`, or kNil.
+    std::uint32_t find_level(Side side, Price price) const;
+    // The level at `price`, created (empty) if missing. After reserve_one(side): never throws.
+    std::uint32_t level_at(Side side, Price price);
+    // Removes `level` from its ladder and frees it, if it has no orders left.
+    void drop_level_if_empty(Side side, std::uint32_t level);
     // Removes resting order `n` (index entry, node and, if it empties, its level).
     void erase(std::uint32_t n);
-    template <typename Book>
-    void erase_level_if_empty(Book& book, Price price);
-    void relink_levels();  // after a copy: node.level -> this book's levels
 
-    Bids bids_;
-    Asks asks_;
+    Ladder bids_;
+    Ladder asks_;
+    std::vector<Level> levels_;
+    std::uint32_t free_level_ = kNil;
     std::vector<Node> nodes_;
     std::uint32_t free_head_ = kNil;
     detail::FlatIndex index_;
