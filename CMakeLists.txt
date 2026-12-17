@@ -140,4 +140,24 @@ if(OB_BUILD_TESTS)
   # Small, fast run so CI (including the sanitizer job) checks that the benchmark's replay
   # matches its generator. This is a correctness smoke test, not a performance measurement.
   add_test(NAME benchmark_smoke COMMAND ob_benchmark --orders 20000 --seed 7 --sample-every 3)
+
+  # Synthetic ITCH day (Stage 3, step 6): a deterministic generator built from the test
+  # fixtures, for the replay benchmark and the CI performance guard. No market data needed.
+  add_executable(ob_itch_synth tests/itch_synth.cpp)
+  target_include_directories(ob_itch_synth PRIVATE tests)
+
+  # Allocation guard: once the books reach their working size, replaying more messages must
+  # not allocate. Deterministic, so it runs in every build type, sanitizers included.
+  add_test(NAME replay_synth_data
+           COMMAND ob_itch_synth ${CMAKE_BINARY_DIR}/synth_small.itch
+                   --frames 200000 --stocks 50 --max-live 64 --seed 7)
+  set_tests_properties(replay_synth_data PROPERTIES FIXTURES_SETUP synth_small)
+  add_test(NAME replay_alloc_guard_ticker
+           COMMAND ob_replay_bench ${CMAKE_BINARY_DIR}/synth_small.itch --ticker SYN0
+                   --runs 1 --max-late-allocs 0)
+  add_test(NAME replay_alloc_guard_all_symbols
+           COMMAND ob_replay_bench ${CMAKE_BINARY_DIR}/synth_small.itch --all-symbols
+                   --runs 1 --max-late-allocs 0)
+  set_tests_properties(replay_alloc_guard_ticker replay_alloc_guard_all_symbols
+                       PROPERTIES FIXTURES_REQUIRED synth_small)
 endif()

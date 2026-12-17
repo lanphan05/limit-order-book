@@ -55,6 +55,19 @@ ring size tried (down to 1-byte chunks); bytes read before an error arrive first
 error with the inner message; destroying it mid-stream does not hang; and a replay through it
 equals a direct replay. CI runs the suite under ThreadSanitizer (`-DOB_TSAN=ON`).
 
+Allocation guard (Stage 3, ctest `replay_alloc_guard_ticker` and
+`replay_alloc_guard_all_symbols`): `ob_itch_synth` writes a small synthetic ITCH day (50
+stocks, 200,000 order messages, an opening book that takes every book to its working size),
+and `ob_replay_bench --max-late-allocs 0` fails if replaying its second half makes even one
+heap allocation, in one-ticker and all-symbols mode. Allocation counts do not depend on the
+machine, so this runs in every build, sanitizers included.
+
+Performance guard (Stage 3, CI job `perf-guard`, Release): replays a 4M-message synthetic day
+in memory (one ticker, all symbols, decode only) with `--max-ns-per-frame` and
+`--max-late-allocs 0`, and runs `ob_benchmark --max-ns-per-op`. The time limits are about 4x
+the development VM's numbers, so they catch gross regressions without failing on a noisy
+shared runner. Both tools exit 4 when a limit is broken.
+
 ## 2. Synthetic integration tests (`tests/replay_scenarios_test.cpp`)
 
 Each test is a fixed ITCH message sequence with a final book worked out by hand. It runs

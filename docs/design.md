@@ -964,3 +964,39 @@ Write one entry per decision or optimization. Interviewers love this.
   once the books reach their working size (the AAPL run's second half has none). The AAPL
   first-half allocations are mostly the stock directory (one entry per `R` message).
   All tests pass, and the all-symbols summary CSV on the 48M-frame prefix is unchanged.
+
+### 2026-12-17: Stage 3, step 6: performance regression guard in CI
+- **Context:** the gains of steps 1 to 4 should not quietly disappear. CI has no market data
+  and runs on shared machines whose speed varies.
+- **Options considered:** exact instruction counts (`perf stat` or valgrind; not available on
+  GitHub's hosted runners without extra setup, and slow); tight time limits (flaky on shared
+  runners); loose time limits plus checks that do not depend on the machine. The last chosen.
+- **Choice:**
+  - `ob_itch_synth` (built from the test fixtures) writes a deterministic synthetic ITCH day:
+    K stocks, an opening book of L orders per stock at every price it will use, then N random
+    adds, deletes, cancels, executions and replaces that never cross and never exceed L live
+    orders per stock. So every book reaches its working size before the random flow starts.
+  - `ob_replay_bench --max-ns-per-frame X --max-late-allocs N` and
+    `ob_benchmark --max-ns-per-op X` exit 4 when a limit is broken.
+  - ctest (every build, sanitizers included): `replay_alloc_guard_ticker` and
+    `replay_alloc_guard_all_symbols`, 0 allocations allowed in the second half.
+  - CI job `perf-guard` (Release): 4M-message day, 5 runs each.
+- **Machine-independent part:** the allocation check. Getting it to 0 took two changes: the
+  `FeedState` reserves room for the day's System Events (the closing three arrived after the
+  midpoint and grew the vector), and the generator's opening book (without it, a book could
+  meet its 33rd price level late in the run and grow its ladder, which is correct behaviour
+  but not a steady state). Checked for seeds 1, 2, 3 and 7 at 200k and 1M messages: 0 late
+  allocations in both modes, every time. Under ASan/UBSan too.
+- **Limits (device VM, median of 5, 4M messages, 200 stocks):**
+
+  | Run | Measured | CI limit |
+  | --- | --- | --- |
+  | one ticker (SYN0) | 18.6 ns/frame | 80 |
+  | all symbols | 122.2 ns/frame | 500 |
+  | decode only | 31.2 ns/frame | 120 |
+  | `ob_benchmark --orders 2000000` | 54.0 ns/op | 200 |
+
+  About 4x headroom, so a shared runner's noise does not fail the job. The time limits catch
+  only gross regressions (several times slower); smaller ones show up in the numbers the job
+  prints, not as failures. Per-message allocation always fails, whatever the machine.
+  If the first CI runs show a different baseline, the limits should be retuned from them.

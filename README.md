@@ -64,6 +64,10 @@ What each covers, how to run the real-data test, and what it does and does not p
 
 ## Benchmark
 
+CI's `perf-guard` job runs the benchmarks below on every push with loose time limits and an
+exact "no allocation in steady state" check (see [docs/testing.md](docs/testing.md)). To make
+the same synthetic ITCH day locally: `./build/ob_itch_synth synth.itch --frames 4000000`.
+
 `ob_benchmark` replays a deterministic synthetic stream of limit adds, cancels and modifies.
 Always measure a **Release** build (the program prints a warning if it is not optimized).
 

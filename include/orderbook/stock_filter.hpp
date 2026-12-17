@@ -70,6 +70,10 @@ struct SystemEventRecord {
 // phase from System Events and the latest timestamp.
 class FeedState {
   public:
+    // A day has six System Events; room for them up front keeps the end of the day (the last
+    // three arrive after 16:00) free of allocation.
+    FeedState() { system_events_.reserve(16); }
+
     // Handles market-wide messages. For a Stock Directory message, registers it and returns it
     // only if it was newly Added (a stock the caller has not seen); nullptr otherwise. Rejected
     // and repeated entries are counted by result, never routed.

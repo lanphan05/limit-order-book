@@ -98,6 +98,10 @@ struct Args {
     int runs = 5;
     std::uint64_t sample_every = 0;  // 0 = no timing run
     bool validate_all = false;
+    // Regression guards (CI): exit 4 when the median is slower, or the second half allocates
+    // more, than these. Off by default.
+    std::uint64_t max_ns_per_frame = 0;
+    std::optional<std::uint64_t> max_late_allocs;
 };
 
 // Accepts nothing: measures framing, decode and the replay loop alone.
@@ -162,10 +166,16 @@ void usage(std::FILE* out, const char* argv0) {
     std::fprintf(out,
                  "usage: %s FILE[.gz] (--ticker SYMBOL | --all-symbols | --decode-only)\n"
                  "          [--frames N] [--runs R] [--sample-every K] [--validate-all]\n"
+                 "          [--max-ns-per-frame X] [--max-late-allocs N]\n"
                  "  --frames N        frames loaded into memory (default 20000000; about 31 bytes\n"
                  "                    each on average, so 20M is roughly 0.65 GB)\n"
                  "  --runs R          timed runs after one warm-up (default 5)\n"
-                 "  --sample-every K  one extra run with per-message timing every K frames\n",
+                 "  --sample-every K  one extra run with per-message timing every K frames\n"
+                 "  --validate-all    decode and check every frame (no header-first skipping)\n"
+                 "  --max-ns-per-frame X  regression guard: exit 4 if the median run takes more\n"
+                 "                    than X ns per frame\n"
+                 "  --max-late-allocs N   regression guard: exit 4 if a timed run makes more than\n"
+                 "                    N heap allocations while replaying the second half\n",
                  argv0);
 }
 
@@ -226,6 +236,12 @@ Args parse(int argc, char** argv) {
             a.validate_all = true;
         } else if (arg == "--sample-every") {
             a.sample_every = positive("--sample-every");
+        } else if (arg == "--max-ns-per-frame") {
+            a.max_ns_per_frame = positive("--max-ns-per-frame");
+        } else if (arg == "--max-late-allocs") {
+            a.max_late_allocs = number(value);
+            if (!a.max_late_allocs) die("--max-late-allocs needs a number");
+            ++i;
         } else {
             std::fprintf(stderr, "error: unknown option %s\n", arg.c_str());
             std::exit(1);
@@ -349,10 +365,12 @@ int main(int argc, char** argv) {
     std::vector<double> secs;
     bool consistent = true;
     RunResult last;
+    std::uint64_t worst_late = 0;
     for (int i = 0; i < a.runs; ++i) {
         last = run_once(a, buf, nullptr);
         secs.push_back(last.seconds);
         consistent = consistent && last.print == warm.print;
+        worst_late = std::max(worst_late, last.late_allocations);
     }
     std::vector<double> sorted = secs;
     std::sort(sorted.begin(), sorted.end());
@@ -383,6 +401,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: runs produced different results\n");
         return 2;
     }
+    bool guard_ok = true;
+    if (a.max_ns_per_frame != 0) {
+        const double ns = n == 0 ? 0.0 : median * 1e9 / n;
+        const bool pass = ns <= static_cast<double>(a.max_ns_per_frame);
+        guard_ok = guard_ok && pass;
+        std::printf("  guard       %s: median %.1f ns/frame, limit %llu\n", pass ? "PASS" : "FAIL",
+                    ns, static_cast<unsigned long long>(a.max_ns_per_frame));
+    }
+    if (a.max_late_allocs) {
+        const bool pass = worst_late <= *a.max_late_allocs;
+        guard_ok = guard_ok && pass;
+        std::printf("  guard       %s: at most %s allocations in a second half, limit %s\n",
+                    pass ? "PASS" : "FAIL", with_commas(worst_late).c_str(),
+                    with_commas(*a.max_late_allocs).c_str());
+    }
     if (a.sample_every != 0) {
         ReplayTiming timing;
         timing.sample_every = a.sample_every;
@@ -397,5 +430,5 @@ int main(int argc, char** argv) {
                     static_cast<double>(peak_rss_bytes()) / 1e6,
                     static_cast<double>(buf.size()) / 1e6);
     }
-    return 0;
+    return guard_ok ? 0 : 4;
 }
